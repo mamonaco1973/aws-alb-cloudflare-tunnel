@@ -9,6 +9,7 @@
 #   Cloudflare Tunnel, its route, the cloudflared connector  (tunnel.tf)
 #   Cognito user pool, app client, two lab users             (cognito.tf)
 #   Cloudflare Access: Cognito as OIDC login, app, policy    (access.tf)
+#   self sign-up: post-confirmation Lambda adds to the group (signup.tf)
 #
 # Nothing in AWS accepts a connection from the internet. The connector
 # dials out to Cloudflare and keeps the tunnel open; Cloudflare sends
@@ -36,6 +37,9 @@ terraform {
     }
     random = {
       source = "hashicorp/random"
+    }
+    archive = {
+      source = "hashicorp/archive"
     }
   }
 }

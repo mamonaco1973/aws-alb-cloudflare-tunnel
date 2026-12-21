@@ -7,6 +7,8 @@ Cloudflare sends requests for the app's name back down that tunnel, but
 only after **Cloudflare Access** has signed the visitor in. The sign-in is
 an **Amazon Cognito** user pool, plugged into Access as an OpenID Connect
 identity provider, and only members of one Cognito group get through.
+**You can create your own account** on the Cognito sign-in page: confirm
+your email and a Cognito trigger adds you to that group.
 
 One `./apply.sh` builds all of it, with no console steps:
 
@@ -17,9 +19,10 @@ One `./apply.sh` builds all of it, with no console steps:
   backend on HTTPS with its own self-signed certificate, and the
   `cloudflared` connector. They are all in private subnets, and the NAT
   gateway is their only way out.
-* **A Cognito user pool** with its hosted login page, an app client for
-  Access, a group named `allowed`, and two lab users: one in the group and
-  one not.
+* **A Cognito user pool** with its hosted login page and **self sign-up**,
+  an app client for Access, a group named `allowed`, a post-confirmation
+  Lambda that adds every new account to that group, and two lab users: one
+  in the group and one not.
 * **Cloudflare Access**, with Cognito as the identity provider, an
   application on `tunnel.<your zone>` and a policy that admits the
   `allowed` group.
@@ -29,7 +32,8 @@ One `./apply.sh` builds all of it, with no console steps:
 
 `./apply.sh` then runs **`./validate.sh`**, which checks all of it and
 signs in through the real browser flow as both users. The one in the group
-gets the page; the other is turned away. `./destroy.sh` removes
+gets the page; the other is turned away. It also signs up a throwaway
+account, checks that it gets in, and deletes it. `./destroy.sh` removes
 everything.
 
 <picture>
@@ -108,6 +112,28 @@ origin_request = {
   misconfigured Access policy at the edge couldn't deliver an unsigned
   request to the ALB.
 
+### Creating your own account
+
+1. Open `https://tunnel.<zone>/` in a private window. Access sends you to
+   the Cognito sign-in page.
+2. Click **Sign up**, enter your email address and a password (at least 12
+   characters, with upper case, lower case and a number).
+3. Cognito emails a six-digit code from **`no-reply@verificationemail.com`**
+   (check spam). Enter it on the next page.
+4. Confirming the code runs the **post-confirmation trigger**
+   (`signup.tf`), a small Lambda that adds the new account to the
+   `allowed` group.
+5. You're sent back through Access, which reads `cognito:groups` from your
+   ID token, finds `allowed`, and lets you in. The page shows your email.
+
+Cognito sends that mail with its own built-in sender: no SES setup, but at
+most **50 emails a day** per account. That's fine for a lab; production
+would send through SES. To make sign-ups wait for approval instead, remove
+`lambda_config` from the user pool: new accounts can then sign in to
+Cognito but Access refuses them until someone adds them to `allowed` in
+the Cognito console. Anyone who finds the URL can sign up, so destroy the
+lab when you're done with it.
+
 ### Cognito as an OIDC identity provider
 
 A Cognito user pool is a standard OpenID Connect provider. Access needs
@@ -132,9 +158,10 @@ the second lab user is refused even though Cognito accepts their password.
 To let a user in, add them to the group in Cognito; Access picks it up at
 their next sign-in.
 
-The lab users are created by Terraform with permanent random passwords,
-and their email is marked verified. Cognito sends no mail, and the pool
-has no self sign-up. The hosted login is the **classic** hosted UI
+The two Terraform lab users are created with permanent random passwords,
+and their email is marked verified, so Cognito sends them no mail. They
+never go through sign-up confirmation, so the trigger doesn't touch them:
+`denied@<zone>` stays outside the group. The hosted login is the **classic** hosted UI
 (`managed_login_version = 1`), a plain HTML form; the newer managed login
 works the same way in a browser.
 
@@ -205,7 +232,7 @@ export CLOUDFLARE_API_TOKEN=...
 `apply.sh`:
 1. `check_env.sh`: tools, AWS credentials, the token, the zone and its
    delegation, the Zero Trust team domain and the account permissions.
-2. `terraform apply` in `01-lab/` (48 resources).
+2. `terraform apply` in `01-lab/` (53 resources).
 3. Waits for the ALB's health check to report the backend healthy.
 4. Waits for Cloudflare to report the tunnel **healthy**, meaning the
    connector has booted, read its token and dialed out.
@@ -242,9 +269,12 @@ NOTE: Certificate:  313e96af-4e9f-43ac-84d1-040d13b57ba0
 9  Login page          Cognito hosted login (alb-cft-133671)              PASS
 10 allowed user        backend page as allowed, ALB->backend TLSv1.3      PASS
 11 denied user         signed in, Access: no access (not in group)        PASS
-12 Key exchange        X25519MLKEM768 at the edge                         PASS
+12 Self sign-up        new account in allowed, reached the page           PASS
+13 Key exchange        X25519MLKEM768 at the edge                         PASS
 
-NOTE: Sign in at https://tunnel.mikes-cloudflare-labs.com/ with:
+NOTE: Create your own account at https://tunnel.mikes-cloudflare-labs.com/ (Sign up on the
+NOTE: Cognito page; the code comes from no-reply@verificationemail.com),
+NOTE: or sign in with:
 NOTE:   allowed@mikes-cloudflare-labs.com  <password>  (allowed)
 NOTE:   denied@mikes-cloudflare-labs.com   <password>  (denied)
 
@@ -265,9 +295,10 @@ NOTE: Cloudflare Access (Cognito sign-in) and the tunnel.
 | 9 | Login page | Access hands the browser to the Cognito hosted login |
 | 10 | allowed user | the full sign-in (Access, Cognito form, callback) ends on the backend page, which names the user and shows the HTTPS hops |
 | 11 | denied user | the same sign-in ends at Access's "That account does not have access." |
-| 12 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
+| 12 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches the page; it's deleted afterwards |
+| 13 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
 
-Checks 9–11 drive the browser flow with `curl`. Access's sign-in page
+Checks 9–12 drive the browser flow with `curl`. Access's sign-in page
 forwards to Cognito with JavaScript, so `validate.sh` takes the same
 Cognito link from the page, as a browser would.
 
@@ -279,7 +310,8 @@ Cognito link from the page, as a browser would.
 
 One `terraform destroy` removes everything the lab made, in AWS and at
 Cloudflare: the VPC and everything in it, the ACM certificate, the SSM
-parameter, the Cognito pool and its users, the tunnel and its route, the
+parameter, the Cognito pool and every account in it (including ones you
+signed up), the post-confirmation Lambda, the tunnel and its route, the
 Access application, policy and identity provider, and both DNS records.
 The zone, its other records and the Zero Trust organization are never
 touched. `CLOUDFLARE_API_TOKEN` must still be set.
@@ -294,8 +326,8 @@ Per hour while the lab is up, in us-east-1:
 * a public IPv4 address for the NAT gateway ($0.005 an hour)
 
 That is roughly **$0.10 an hour**. The ACM certificate, the SSM parameter
-(standard tier) and Cognito (well within its free tier of monthly active
-users) cost nothing here. Cloudflare Tunnel and Access are free on the Zero
+(standard tier), the Lambda and Cognito (well within its free tier of
+monthly active users) cost nothing here. Cloudflare Tunnel and Access are free on the Zero
 Trust Free plan, up to 50 users.
 
 ## Files
@@ -310,9 +342,11 @@ Trust Free plan, up to 50 users.
 | `01-lab/alb.tf` | Internal ALB, target group, `:443` listener (post-quantum policy) |
 | `01-lab/tunnel.tf` | The tunnel, its token, its route to the ALB (certificate and Access token checks) and the proxied CNAME |
 | `01-lab/connector.tf` | The token in SSM Parameter Store, the connector role and instance |
-| `01-lab/cognito.tf` | User pool, hosted login domain, app client for Access, the `allowed` group, two lab users |
+| `01-lab/cognito.tf` | User pool with self sign-up, hosted login domain, app client for Access, the `allowed` group, two lab users |
+| `01-lab/signup.tf` | The post-confirmation Lambda that adds new accounts to `allowed`, its role and Cognito's permission to call it |
+| `01-lab/code/post_confirmation.py` | The trigger's code |
 | `01-lab/access.tf` | Cognito as an OIDC identity provider, the group policy, the Access application |
-| `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords (sensitive) |
+| `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
 | `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, `cloudflared` from GitHub, a systemd service |
 | `01-lab/scripts/backend.sh.tpl` | The backend's ten-year self-signed certificate, NGINX on 443, and the demo page |
 | `check_env.sh` | Tools, AWS login, the Cloudflare token, zone, Zero Trust organization and permissions |
@@ -334,6 +368,11 @@ Trust Free plan, up to 50 users.
   The connector's `snap install aws-cli` failed once with "unable to
   contact snap store" and worked a minute later, so it's retried. Snaps
   also install to `/snap/bin`, which isn't on cloud-init's `PATH`.
+* **The sign-up test can't read mail.** `validate.sh` creates its
+  throwaway account with the `SignUp` API and confirms it with
+  `AdminConfirmSignUp`, which runs the same post-confirmation trigger as
+  typing the emailed code. The client has a secret, so `SignUp` needs a
+  `SECRET_HASH`: Base64(HMAC-SHA256(secret, username + client ID)).
 * **Timings** in us-east-1: the first apply took about 5 minutes of
   Terraform (the NAT gateway and the ALB, about 2 minutes each, in
   parallel). The tunnel was healthy about a minute after the connector

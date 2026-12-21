@@ -86,3 +86,15 @@ output "lab_users" {
   }
   sensitive = true
 }
+
+# For validate.sh's sign-up test: the Cognito SignUp API needs a
+# SECRET_HASH computed with the client secret, because the client has
+# one.
+output "app_client_id" {
+  value = aws_cognito_user_pool_client.access.id
+}
+
+output "app_client_secret" {
+  value     = aws_cognito_user_pool_client.access.client_secret
+  sensitive = true
+}

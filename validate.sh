@@ -20,11 +20,15 @@
 #                          names the user and shows the tunnel path
 #   11  denied@<zone>      signs in, and Access refuses (not in the
 #                          "allowed" group)
-#   12  Key exchange       the edge negotiates X25519MLKEM768 (needs
+#   12  Self sign-up       a throwaway account made through Cognito's
+#                          sign-up API and confirmed lands in
+#                          "allowed" (post-confirmation trigger) and
+#                          reaches the page; it is then deleted
+#   13  Key exchange       the edge negotiates X25519MLKEM768 (needs
 #                          OpenSSL 3.5+ here)
 #
-# Checks 10 and 11 run the whole browser flow with curl: Access, the
-# Cognito login form, the callback to the team domain, and back.
+# Checks 10-12 run the whole browser flow with curl: Access, the Cognito
+# login form, the callback to the team domain, and back.
 #
 # DNS checks ask one of the zone's Cloudflare name servers directly, and
 # requests to <fqdn> go to an edge address from it, so a local DNS cache
@@ -69,6 +73,9 @@ rr_value=$(out validation_record_value)
 alb_arn=$(out alb_arn)
 listener_arn=$(out https_listener_arn)
 cognito=$(out cognito_domain)
+pool_id=$(out user_pool_id)
+client_id=$(out app_client_id)
+client_secret=$(out app_client_secret)
 
 if [[ -z "${cert_arn}" || -z "${alb_arn}" || -z "${tunnel_id}" ]]; then
   echo "ERROR: The lab is not deployed. Run ./apply.sh first."
@@ -392,7 +399,59 @@ fi
 result 11 "${denied%%@*} user" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 12 Post-quantum key exchange, browser to edge
+# 12 Self sign-up
+# ------------------------------------------------------------------------------
+# What the hosted page's "Sign up" link does, through the API: SignUp
+# creates an unconfirmed account and Cognito mails it a code. Instead of
+# reading the mail, AdminConfirmSignUp confirms it, which runs the same
+# post-confirmation trigger as entering the code. The account must then
+# be in "allowed" and get through Access. It is deleted afterwards, even
+# if a step fails.
+#
+# The code email goes to an address that receives no mail, and counts
+# toward Cognito's 50 emails a day.
+#
+# The app client has a secret, so SignUp needs SECRET_HASH:
+# Base64(HMAC-SHA256(secret, username + client id)).
+# ------------------------------------------------------------------------------
+
+ok=no
+probe="signup-test-$(openssl rand -hex 3)@${ZONE_NAME}"
+probe_pass="Lab$(openssl rand -hex 6)Q9"
+cleanup_probe() {
+  aws cognito-idp admin-delete-user --user-pool-id "${pool_id}" \
+    --username "${probe}" >/dev/null 2>&1 || true
+}
+trap 'cleanup_probe; rm -rf "${work}"' EXIT
+
+hash=$(printf '%s' "${probe}${client_id}" \
+  | openssl dgst -sha256 -hmac "${client_secret}" -binary | base64)
+if ! aws cognito-idp sign-up --client-id "${client_id}" \
+     --secret-hash "${hash}" --username "${probe}" \
+     --password "${probe_pass}" \
+     --user-attributes "Name=email,Value=${probe}" >/dev/null 2>&1; then
+  detail="SignUp refused (self sign-up off?)"
+elif ! aws cognito-idp admin-confirm-sign-up --user-pool-id "${pool_id}" \
+     --username "${probe}" >/dev/null 2>&1; then
+  detail="confirm failed (trigger error?)"
+elif ! aws cognito-idp admin-list-groups-for-user \
+     --user-pool-id "${pool_id}" --username "${probe}" \
+     --query 'Groups[].GroupName' --output text | grep -qw allowed; then
+  detail="confirmed, but not added to allowed"
+else
+  read -r code final < <(sign_in "${probe}" "${probe_pass}")
+  if [[ "${code}" == "200" && "$(cell user)" == "${probe}" ]]; then
+    detail="new account in allowed, reached the page"
+    ok=yes
+  else
+    detail="in allowed, but ${code} at ${final:0:30}"
+  fi
+fi
+cleanup_probe
+result 12 "Self sign-up" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# 13 Post-quantum key exchange, browser to edge
 # ------------------------------------------------------------------------------
 
 ok=no
@@ -410,10 +469,12 @@ else
     detail="ML-KEM refused${group:+ (${group})}"
   fi
 fi
-result 12 "Key exchange" "${detail}" "${ok}"
+result 13 "Key exchange" "${detail}" "${ok}"
 
 echo ""
-echo "NOTE: Sign in at https://${fqdn}/ with:"
+echo "NOTE: Create your own account at https://${fqdn}/ (Sign up on the"
+echo "NOTE: Cognito page; the code comes from no-reply@verificationemail.com),"
+echo "NOTE: or sign in with:"
 printf "NOTE:   %-34s %s\n" "${allowed}" "$(user_pass allowed)  (allowed)"
 printf "NOTE:   %-34s %s\n" "${denied}" "$(user_pass denied)  (denied)"
 echo ""

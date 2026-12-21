@@ -13,14 +13,20 @@
 # an ID token. The token carries the user's email and their Cognito
 # groups (cognito:groups), which the Access policy checks.
 #
-# The lab makes two users, so validate.sh can show both answers:
+# Anyone can create an account on the hosted login page (self sign-up):
+# Cognito emails a code to confirm the address, and the post-confirmation
+# trigger (signup.tf) then puts the account in the "allowed" group, which
+# is what the Access policy admits.
+#
+# Terraform also makes two users, so validate.sh can show both answers:
 #
 #   allowed@<zone>  member of the "allowed" group   -> reaches the app
 #   denied@<zone>   signs in fine, in no group      -> Access says no
 #
-# Neither address needs to receive mail: Terraform creates the users with
+# Neither address needs to receive mail: Terraform creates them with
 # permanent passwords and marks the email verified, and Cognito sends
-# nothing (message_action = SUPPRESS, admin-only sign-up).
+# them nothing (message_action = SUPPRESS). Admin-created users never pass
+# through sign-up confirmation, so the trigger leaves them alone.
 # ==============================================================================
 
 resource "random_id" "suffix" {
@@ -32,10 +38,31 @@ resource "aws_cognito_user_pool" "lab" {
 
   username_attributes = ["email"]
 
-  # Only an administrator (here, Terraform) creates users; the hosted
-  # login page shows no sign-up link.
+  # Self sign-up: the hosted login page shows a "Sign up" link. Cognito
+  # sends the new address a verification code (auto_verified_attributes)
+  # and the account can sign in once it is confirmed.
   admin_create_user_config {
-    allow_admin_create_user_only = true
+    allow_admin_create_user_only = false
+  }
+
+  auto_verified_attributes = ["email"]
+
+  # Cognito's own sender: no SES setup, mail from
+  # no-reply@verificationemail.com, at most 50 emails a day per account.
+  # Enough for a lab; production would send through SES.
+  email_configuration {
+    email_sending_account = "COGNITO_DEFAULT"
+  }
+
+  verification_message_template {
+    default_email_option = "CONFIRM_WITH_CODE"
+    email_subject        = "Your alb-cft lab verification code"
+    email_message        = "Your verification code is {####}"
+  }
+
+  # Runs after a sign-up is confirmed: adds the user to "allowed".
+  lambda_config {
+    post_confirmation = aws_lambda_function.post_confirmation.arn
   }
 
   password_policy {

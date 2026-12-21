@@ -9,3 +9,6 @@
 
 __pycache__/
 *.pyc
+
+# Lambda zips built by archive_file
+build/

@@ -104,7 +104,7 @@ NODES = {
     "edge":      (500, 70, 480, "amber", "signpost", "Cloudflare Access",
                   "policy: Cognito group allowed"),
     "cognito":   (1080, 70, 480, "blue", "badge", "Cognito user pool",
-                  "hosted login · OIDC"),
+                  "hosted login · self sign-up → group"),
     "connector": (500, 330, 480, "green", "network", "cloudflared",
                   "no inbound · token from SSM Parameter Store"),
     "alb":       (500, 540, 480, "green", "split", "Internal ALB :443",
