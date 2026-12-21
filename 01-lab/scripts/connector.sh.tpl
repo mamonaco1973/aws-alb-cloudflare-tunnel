@@ -1,12 +1,18 @@
 #!/bin/bash
 # ==============================================================================
-# connector.sh.tpl — cloudflared as a systemd service
+# connector.sh.tpl — cloudflared in Docker, run by Docker Compose
 #
 # Rendered by Terraform (templatefile) and run once by cloud-init.
 #
 #   1  read the tunnel token from SSM Parameter Store (SecureString)
-#   2  install cloudflared from Cloudflare's GitHub releases
-#   3  run "cloudflared tunnel run" with the token from a root-only file
+#   2  install Docker and the Compose plugin from Ubuntu's archive
+#   3  write /opt/cloudflared/compose.yaml and start it: one container,
+#      cloudflare/cloudflared:${cloudflared_version}, token from a root-only
+#      env file
+#
+# Docker keeps the container running: restart: unless-stopped brings it
+# back after a crash, and because the docker service starts at boot, after
+# a reboot too. No systemd unit of its own is needed.
 #
 # The tunnel's routing rules are not here: they live at Cloudflare
 # (config_src = "cloudflare") and cloudflared downloads them when it
@@ -62,44 +68,52 @@ printf 'TUNNEL_TOKEN=%s\n' "$${token}" > /etc/cloudflared/token.env
 unset token
 
 # ------------------------------------------------------------------------------
-# cloudflared
+# Docker and Compose
 # ------------------------------------------------------------------------------
-# The latest release's .deb from GitHub: one download, no apt repository
-# to add, works on any Ubuntu release.
-# ------------------------------------------------------------------------------
-
-curl -fsSL -o /tmp/cloudflared.deb \
-  https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
-dpkg -i /tmp/cloudflared.deb
-cloudflared --version
-
-# ------------------------------------------------------------------------------
-# The service
-# ------------------------------------------------------------------------------
-# TUNNEL_TOKEN from a root-only file instead of --token on the command
-# line, where any user could read it with ps. --no-autoupdate leaves
-# upgrades to apt/dpkg. The metrics server on localhost answers /ready
-# with 200 once at least one connection to Cloudflare is up, which is
-# handy over SSM: curl -s localhost:20241/ready
+# Ubuntu's own packages: docker.io (the engine) and docker-compose-v2 (the
+# "docker compose" plugin). No third-party apt repository to add.
 # ------------------------------------------------------------------------------
 
-cat > /etc/systemd/system/cloudflared.service <<'UNIT'
-[Unit]
-Description=Cloudflare Tunnel connector (alb-cft lab)
-After=network-online.target
-Wants=network-online.target
+apt-get update -y
+apt-get install -y docker.io docker-compose-v2
+systemctl enable --now docker
 
-[Service]
-Type=notify
-EnvironmentFile=/etc/cloudflared/token.env
-ExecStart=/usr/bin/cloudflared --no-autoupdate --metrics 127.0.0.1:20241 tunnel run
-Restart=on-failure
-RestartSec=5s
+# ------------------------------------------------------------------------------
+# compose.yaml
+# ------------------------------------------------------------------------------
+# image          pinned (Terraform variable cloudflared_version), so a new
+#                cloudflared release never arrives unannounced; change the
+#                variable to upgrade, which rebuilds this instance.
+# command        --no-autoupdate: the image is the version. The metrics
+#                server answers /ready with 200 once a connection to
+#                Cloudflare is up: curl -s localhost:20241/ready over SSM.
+# env_file       TUNNEL_TOKEN from the root-only file, not on the command
+#                line or in compose.yaml.
+# network_mode   host: cloudflared uses the instance's network and DNS
+#                directly (the internal ALB's name resolves through the VPC
+#                resolver either way), and the metrics port is on the
+#                instance's localhost without publishing it.
+# ------------------------------------------------------------------------------
 
-[Install]
-WantedBy=multi-user.target
-UNIT
+install -d -m 755 /opt/cloudflared
+cat > /opt/cloudflared/compose.yaml <<'COMPOSE'
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:${cloudflared_version}
+    container_name: cloudflared
+    restart: unless-stopped
+    network_mode: host
+    env_file: /etc/cloudflared/token.env
+    command: tunnel --no-autoupdate --metrics 127.0.0.1:20241 run
+COMPOSE
 
-systemctl daemon-reload
-systemctl enable --now cloudflared
+# Pull separately so a Docker Hub hiccup at boot is retried, not fatal.
+for attempt in $(seq 1 10); do
+  docker compose -f /opt/cloudflared/compose.yaml pull && break
+  echo "NOTE: Image pull failed (attempt $${attempt}), retrying."
+  sleep 10
+done
+
+docker compose -f /opt/cloudflared/compose.yaml up -d
+docker compose -f /opt/cloudflared/compose.yaml ps
 echo "NOTE: Bootstrap complete."

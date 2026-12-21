@@ -173,13 +173,54 @@ for the tunnel. So the token goes from Terraform into an **SSM Parameter
 Store SecureString**, and the connector's role may read only that
 parameter. User data would have been simpler, but anyone with
 `ec2:DescribeInstanceAttribute` can read user data. On the instance it
-lives in a root-only file that systemd passes as `TUNNEL_TOKEN`, so it's
-not on the command line either. It is still in Terraform state, like every
+lives in a root-only file that Docker Compose passes to the container as
+`TUNNEL_TOKEN` (`env_file`), so it's not on the command line or in
+`compose.yaml` either. It is still in Terraform state, like every
 secret Terraform creates, so keep the state private.
 
 The tunnel's routing lives at Cloudflare (`config_src = "cloudflare"`), so
 `cloudflared` needs no config file: it downloads the routes when it
 connects, and changing them needs nothing on the instance.
+
+### The connector: `cloudflared` in Docker Compose
+
+The connector instance runs `cloudflared` as a container, the way it would
+run on ECS, Kubernetes or any host that already runs containers. At boot
+it installs Ubuntu's `docker.io` and `docker-compose-v2` packages and
+writes `/opt/cloudflared/compose.yaml`:
+
+```yaml
+services:
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    container_name: cloudflared
+    restart: unless-stopped
+    network_mode: host
+    env_file: /etc/cloudflared/token.env
+    command: tunnel --no-autoupdate --metrics 127.0.0.1:20241 run
+```
+
+* **The image is pinned** by the Terraform variable `cloudflared_version`,
+  so a new release never shows up unannounced. Change the variable to
+  upgrade; the connector instance is rebuilt with the new version.
+* **`restart: unless-stopped`** brings the container back after a crash
+  and, because the Docker service starts at boot, after a reboot.
+* **`network_mode: host`** lets `cloudflared` use the instance's network
+  and the VPC's DNS directly, and keeps the metrics port on the instance's
+  own `localhost`.
+
+Useful over SSM Session Manager:
+
+```bash
+sudo docker compose -f /opt/cloudflared/compose.yaml ps
+sudo docker logs cloudflared              # "Registered tunnel connection" x4
+curl -s localhost:20241/ready             # 200 once connected
+sudo docker compose -f /opt/cloudflared/compose.yaml restart
+```
+
+For high availability, run the same compose file on a second instance in
+the other private subnet: both use the same token and join the same
+tunnel, and Cloudflare spreads requests across them.
 
 ### Post-quantum TLS
 
@@ -347,7 +388,7 @@ Trust Free plan, up to 50 users.
 | `01-lab/code/post_confirmation.py` | The trigger's code |
 | `01-lab/access.tf` | Cognito as an OIDC identity provider, the group policy, the Access application |
 | `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
-| `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, `cloudflared` from GitHub, a systemd service |
+| `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, Docker and Compose, `compose.yaml` running the pinned `cloudflared` image |
 | `01-lab/scripts/backend.sh.tpl` | The backend's ten-year self-signed certificate, NGINX on 443, and the demo page |
 | `check_env.sh` | Tools, AWS login, the Cloudflare token, zone, Zero Trust organization and permissions |
 | `apply.sh` / `validate.sh` / `destroy.sh` | Lab lifecycle |
@@ -373,6 +414,9 @@ Trust Free plan, up to 50 users.
   `AdminConfirmSignUp`, which runs the same post-confirmation trigger as
   typing the emailed code. The client has a secret, so `SignUp` needs a
   `SECRET_HASH`: Base64(HMAC-SHA256(secret, username + client ID)).
+* **The connector survives a reboot.** After `reboot-instances`, Docker
+  restarted the container on its own and the tunnel was healthy again
+  within about a minute and a half.
 * **Timings** in us-east-1: the first apply took about 5 minutes of
   Terraform (the NAT gateway and the ALB, about 2 minutes each, in
   parallel). The tunnel was healthy about a minute after the connector

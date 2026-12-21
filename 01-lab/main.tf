@@ -73,6 +73,12 @@ variable "instance_type" {
   default     = "t3.micro"
 }
 
+variable "cloudflared_version" {
+  description = "cloudflare/cloudflared image tag the connector runs"
+  type        = string
+  default     = "2026.12.2"
+}
+
 locals {
   fqdn = "${var.host_name}.${var.zone_name}"
 

@@ -13,7 +13,9 @@ Zero Trust lab: an app in private AWS subnets published through a **Cloudflare T
   aws_lb.alb internal, :443 PQ policy, ACM cert; TG HTTPS:443; no :80
   cloudflare_zero_trust_tunnel_cloudflared (config_src=cloudflare)
     → data ..._tunnel_cloudflared_token → aws_ssm_parameter SecureString /alb-cft/tunnel-token
-    → aws_instance.connector (user data: snap aws-cli, get-parameter, cloudflared .deb, systemd TUNNEL_TOKEN EnvironmentFile)
+    → aws_instance.connector (user data: snap aws-cli, get-parameter → /etc/cloudflared/token.env, apt docker.io + docker-compose-v2,
+      /opt/cloudflared/compose.yaml: cloudflare/cloudflared:${var.cloudflared_version} (default 2026.12.2), restart unless-stopped,
+      network_mode host, env_file token, --metrics 127.0.0.1:20241)
   ..._tunnel_cloudflared_config: tunnel.<zone> → https://<internal ALB DNS>, origin_server_name=fqdn,
      access {required, team_name, aud_tag=[app.aud]}; catch-all http_status:404
   cloudflare_dns_record.app CNAME → <tunnel>.cfargotunnel.com proxied ttl 1
@@ -67,6 +69,7 @@ aws-alb-cloudflare-tunnel/
 - cloudflared `origin_request.access` enforces the Access JWT at the origin; `origin_server_name` makes it verify the ACM cert on the internal ALB's DNS name.
 - Team domain was auto-generated: bold-violet-215c.cloudflareaccess.com. It is read from the org data source, never hard-coded.
 - Destroy order is implied: connector → SSM parameter → token data → tunnel. destroy.sh not yet run (auto-mode blocks `terraform destroy` unless the user asks).
+- Connector converted to Docker Compose 2026-12-21 at the user's request (they expect to run cloudflared in containers); 13/13 after, and survived a reboot (container back, tunnel healthy).
 - Verified 2026-12-21: 13/13 after self sign-up (in-place pool update + 5 resources), rerun plan clean. The sign-up check mails a code to signup-test-*@<zone> (no MX), counting toward Cognito's 50/day.
 
 ## House rules

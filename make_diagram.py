@@ -106,7 +106,7 @@ NODES = {
     "cognito":   (1080, 70, 480, "blue", "badge", "Cognito user pool",
                   "hosted login · self sign-up → group"),
     "connector": (500, 330, 480, "green", "network", "cloudflared",
-                  "no inbound · token from SSM Parameter Store"),
+                  "Docker Compose · no inbound · token from SSM"),
     "alb":       (500, 540, 480, "green", "split", "Internal ALB :443",
                   "ACM cert (validated at Cloudflare) · connector only"),
     "backend":   (1080, 540, 480, "navy", "server", "NGINX :443",

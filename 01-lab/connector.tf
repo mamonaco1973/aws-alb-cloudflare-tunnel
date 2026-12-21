@@ -73,10 +73,12 @@ resource "aws_iam_instance_profile" "connector" {
 # CONNECTOR
 # ==============================================================================
 #
-# One Ubuntu 26.04 instance running cloudflared, in a private subnet with
-# no public IP and no inbound rule. At boot it reads the token from SSM,
-# installs cloudflared from Cloudflare's GitHub releases and runs it as a
-# service; cloudflared then dials Cloudflare through the NAT gateway.
+# One Ubuntu 26.04 instance running cloudflared in Docker, in a private
+# subnet with no public IP and no inbound rule. At boot it reads the token
+# from SSM, installs Docker and Compose, and starts the cloudflared
+# container from /opt/cloudflared/compose.yaml; cloudflared then dials
+# Cloudflare through the NAT gateway (which also carries the image pull
+# from Docker Hub).
 #
 # One connector is a single point of failure. For high availability run
 # two or more with the same token, in different Availability Zones:
@@ -103,7 +105,8 @@ resource "aws_instance" "connector" {
 
   # Only the parameter's name goes in user data, never the token.
   user_data = templatefile("${path.module}/scripts/connector.sh.tpl", {
-    token_parameter = aws_ssm_parameter.tunnel_token.name
+    token_parameter     = aws_ssm_parameter.tunnel_token.name
+    cloudflared_version = var.cloudflared_version
   })
 
   tags = {
