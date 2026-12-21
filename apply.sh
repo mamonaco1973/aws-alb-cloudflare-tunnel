@@ -1,0 +1,97 @@
+#!/bin/bash
+# ==============================================================================
+# apply.sh — build the Cloudflare Tunnel + Access + Cognito lab, end to end
+#
+# One terraform apply does everything, with no manual steps:
+#
+#   1  requests an ACM certificate for <host>.<zone> and validates it
+#      through a DNS-only CNAME in the Cloudflare zone
+#   2  builds the VPC (nothing listening on the internet), the NGINX
+#      backend and the internal ALB with the certificate on :443
+#   3  creates the Cognito user pool, its hosted login, an app client and
+#      two lab users (one in the "allowed" group, one not)
+#   4  adds Cognito to Cloudflare Access as an OIDC login, with an
+#      application on <host>.<zone> and a policy for the "allowed" group
+#   5  creates the Cloudflare Tunnel, its route to the internal ALB, the
+#      proxied CNAME to it, and the cloudflared connector that opens it
+#
+# The script then waits for the backend to pass the health check and runs
+# validate.sh, which signs in as both users.
+#
+# Needs CLOUDFLARE_API_TOKEN in the environment (see check_env.sh).
+# Idempotent: a rerun changes nothing.
+# ==============================================================================
+
+set -euo pipefail
+
+cd "$(dirname "$0")"
+
+export AWS_DEFAULT_REGION="us-east-1"
+# AWS_REGION, if set in the caller's shell, overrides AWS_DEFAULT_REGION.
+export AWS_REGION="us-east-1"
+
+# The zone and host names, shared by every script and Terraform.
+source ./lab.env
+
+./check_env.sh
+
+# ==============================================================================
+# BUILD
+# ==============================================================================
+
+echo "NOTE: Building the lab: certificate, ALB, Cognito, Access, tunnel."
+
+cd 01-lab
+terraform init
+terraform apply -auto-approve
+
+tg_arn=$(terraform output -raw target_group_arn)
+cd ..
+
+# ==============================================================================
+# WAIT FOR THE BACKEND
+# ==============================================================================
+#
+# A healthy target proves NGINX finished its user data and that the ALB
+# can reach it. The waiter polls for up to 10 minutes.
+# ==============================================================================
+
+echo "NOTE: Waiting for the backend to pass the ALB health check."
+
+if ! aws elbv2 wait target-in-service --target-group-arn "${tg_arn}"; then
+  echo "ERROR: The target group has no healthy target."
+  aws elbv2 describe-target-health --target-group-arn "${tg_arn}" \
+    --query "TargetHealthDescriptions[].TargetHealth" --output table
+  exit 1
+fi
+
+# ==============================================================================
+# WAIT FOR THE TUNNEL
+# ==============================================================================
+#
+# The connector installs cloudflared at boot and then dials Cloudflare;
+# until it has, Cloudflare answers the site with error 1033. Polls the
+# tunnel's status for up to 10 minutes.
+# ==============================================================================
+
+echo "NOTE: Waiting for the cloudflared connector to bring the tunnel up."
+
+account_id=$(terraform -chdir=01-lab output -raw account_id)
+tunnel_id=$(terraform -chdir=01-lab output -raw tunnel_id)
+status=unknown
+for attempt in $(seq 1 60); do
+  status=$(curl -sS --max-time 20 \
+    -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+    "https://api.cloudflare.com/client/v4/accounts/${account_id}/cfd_tunnel/${tunnel_id}" \
+    | jq -r '.result.status // "unknown"')
+  [[ "${status}" == "healthy" ]] && break
+  sleep 10
+done
+if [[ "${status}" != "healthy" ]]; then
+  echo "ERROR: The tunnel is ${status}. Check the connector over SSM:"
+  echo "       /var/log/alb-cft-connector.log, systemctl status cloudflared"
+  exit 1
+fi
+echo "NOTE: Tunnel is healthy."
+
+./validate.sh
