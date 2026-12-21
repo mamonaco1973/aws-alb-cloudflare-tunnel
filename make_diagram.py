@@ -99,14 +99,14 @@ CF_BOX = (470, 30, 540, 220)               # x, y, w, h
 NODES = {
     "admin":     (40, 70, 300, "purple", "user", "terraform apply",
                   "CLOUDFLARE_API_TOKEN"),
-    "browser":   (40, 400, 300, "purple", "globe", "Browser",
-                  "https://site1|site2.<zone>"),
+    "browser":   (40, 400, 300, "purple", "globe", "Browser / sftp",
+                  "site1|site2|sftp.<zone>"),
     "edge":      (500, 70, 480, "amber", "signpost", "Cloudflare Access",
                   "group allowed · /healthz public"),
     "cognito":   (1080, 70, 480, "blue", "badge", "Cognito user pool",
                   "hosted login · self sign-up → group"),
     "connector": (500, 330, 480, "green", "network", "cloudflared",
-                  "one tunnel, two routes · Docker Compose"),
+                  "one tunnel, three routes · Docker Compose"),
     "nat":       (1250, 330, 330, "navy", "network", "NAT gateway",
                   "the VPC's only way out"),
     "alb1":      (500, 560, 330, "green", "split", "site1 ALB",
@@ -117,6 +117,10 @@ NODES = {
                   "self-signed, 10 years"),
     "be2":       (880, 740, 330, "navy", "server", "NGINX site2",
                   "self-signed, 10 years"),
+    "nlb":       (1250, 560, 330, "pink", "split", "SFTP NLB",
+                  "internal · layer 4 · TCP 22"),
+    "sftpd":     (1250, 740, 330, "pink", "server", "SFTP server",
+                  "1 user · key only · chroot"),
 }
 
 
@@ -149,12 +153,16 @@ EDGES = {
                   "outbound", 1115, 368, "middle", True),
     "e_site1":   (f"M620,{_r('connector')[3]} V{_r('alb1')[1] - 5}",
                   "green", "site1.<zone>", 632, 500, "start", False),
-    "e_site2":   (f"M940,{_r('connector')[3]} V{_r('alb2')[1] - 5}",
-                  "blue", "site2.<zone>", 952, 500, "start", False),
+    "e_site2":   (f"M900,{_r('connector')[3]} V{_r('alb2')[1] - 5}",
+                  "blue", "site2.<zone>", 912, 515, "start", False),
     "e_back1":   (f"M665,{_r('alb1')[3]} V{_r('be1')[1] - 5}", "navy",
                   "HTTPS", 677, 705, "start", False),
     "e_back2":   (f"M1045,{_r('alb2')[3]} V{_r('be2')[1] - 5}", "navy",
                   "HTTPS", 1057, 705, "start", False),
+    "e_sftp":    (f"M960,{_r('connector')[3]} V470 H1415 V{_r('nlb')[1] - 5}",
+                  "pink", "sftp.<zone> · ssh://", 1250, 460, "start", False),
+    "e_sftpd":   (f"M1415,{_r('nlb')[3]} V{_r('sftpd')[1] - 5}", "pink",
+                  "TCP 22", 1427, 705, "start", False),
 }
 
 
@@ -217,7 +225,7 @@ def _boundaries(t):
             f'stroke-dasharray="10 8"')
     cap = f'font-family="{FONT}" font-size="18" font-weight="600"'
     return (f'<path d="{AWS_OUTLINE}" {dash}/>'
-            f'<text x="1250" y="846" {cap} fill="{t["muted"]}">'
+            f'<text x="490" y="854" {cap} fill="{t["muted"]}">'
             f'AWS · us-east-1</text>'
             f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="14" '
             f'{dash}/>'
@@ -230,6 +238,7 @@ def _legend(t):
     x, y = 40, 580
     rows = [("green", False, "site1 request, Access to its ALB"),
             ("blue", False, "site2 request, same tunnel"),
+            ("pink", False, "SFTP (SSH over TCP), same tunnel"),
             ("navy", False, "HTTPS to the backend (not validated)"),
             ("muted", True, "sign-in and outbound traffic")]
     out = []
@@ -265,7 +274,9 @@ def build_architecture(t):
            f'in a private subnet dialed out through the NAT gateway; the '
            f'connector picks the site by host name and checks that site '
            f'internal ALB certificate, and each ALB forwards over HTTPS to '
-           f'its own NGINX backend. Nothing in the VPC accepts inbound '
+           f'its own NGINX backend. SFTP clients reach an internal NLB and '
+           f'an SFTP server through the same tunnel, using cloudflared '
+           f'access ssh on their side. Nothing in the VPC accepts inbound '
            f'connections from the internet.">', "<defs>"]
     # One marker per edge: a shared marker cannot carry per-edge colour.
     for eid, spec in EDGES.items():

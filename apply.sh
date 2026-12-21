@@ -38,6 +38,24 @@ source ./lab.env
 ./check_env.sh
 
 # ==============================================================================
+# THE SFTP USER'S KEY PAIR
+# ==============================================================================
+#
+# Made here, on this machine, once: keys/<user> (private) and
+# keys/<user>.pub. Terraform reads only the .pub file and puts it on the
+# SFTP server, so the private key never leaves keys/ (git-ignored), and is
+# never in Terraform state or AWS. A rerun keeps the existing pair.
+# ==============================================================================
+
+sftp_user="sftpuser"
+if [[ ! -f "keys/${sftp_user}" ]]; then
+  echo "NOTE: Making the SFTP key pair in keys/${sftp_user}."
+  install -d -m 700 keys
+  ssh-keygen -q -t ed25519 -N "" -C "${sftp_user}@alb-cft-lab" \
+    -f "keys/${sftp_user}"
+fi
+
+# ==============================================================================
 # BUILD
 # ==============================================================================
 
@@ -47,21 +65,23 @@ cd 01-lab
 terraform init
 terraform apply -auto-approve
 
-# site<TAB>target group ARN, one line per site.
-targets=$(terraform output -json sites \
-  | jq -r 'to_entries[] | "\(.key)\t\(.value.target_group_arn)"')
+# name<TAB>target group ARN, one line per site, plus the SFTP NLB's.
+targets=$( (terraform output -json sites \
+    | jq -r 'to_entries[] | "\(.key)\t\(.value.target_group_arn)"';
+  terraform output -json sftp | jq -r '"sftp\t\(.target_group_arn)"') )
 cd ..
 
 # ==============================================================================
 # WAIT FOR THE BACKENDS
 # ==============================================================================
 #
-# A healthy target proves NGINX finished its user data and that the ALB
-# can reach it. The waiter polls for up to 10 minutes per site.
+# A healthy target proves NGINX (or sshd, for SFTP) finished its user data
+# and that the load balancer can reach it. The waiter polls for up to 10
+# minutes per target group.
 # ==============================================================================
 
 while IFS=$'\t' read -r site tg_arn; do
-  echo "NOTE: Waiting for ${site}'s backend to pass the ALB health check."
+  echo "NOTE: Waiting for ${site}'s backend to pass its health check."
   if ! aws elbv2 wait target-in-service --target-group-arn "${tg_arn}"; then
     echo "ERROR: ${site}'s target group has no healthy target."
     aws elbv2 describe-target-health --target-group-arn "${tg_arn}" \

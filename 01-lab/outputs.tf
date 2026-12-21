@@ -82,3 +82,22 @@ output "app_client_secret" {
   value     = aws_cognito_user_pool_client.access.client_secret
   sensitive = true
 }
+
+# SFTP: everything a client and validate.sh need, except the private key
+# (keys/, made by apply.sh) and the service token's secret (below).
+output "sftp" {
+  value = {
+    fqdn             = local.sftp_fqdn
+    user             = var.sftp_user
+    nlb_dns_name     = aws_lb.sftp.dns_name
+    nlb_arn          = aws_lb.sftp.arn
+    target_group_arn = aws_lb_target_group.sftp.arn
+    instance_id      = aws_instance.sftp.id
+    token_client_id  = cloudflare_zero_trust_access_service_token.sftp.client_id
+  }
+}
+
+output "sftp_token_secret" {
+  value     = cloudflare_zero_trust_access_service_token.sftp.client_secret
+  sensitive = true
+}

@@ -38,6 +38,7 @@ data "cloudflare_zero_trust_tunnel_cloudflared_token" "lab" {
 #   site1.<zone>          ->  https://<site1's internal ALB>
 #   site2.<zone>/healthz  ->  site2's internal ALB, no token needed
 #   site2.<zone>          ->  https://<site2's internal ALB>
+#   sftp.<zone>           ->  ssh://<the internal NLB>:22   (sftp.tf)
 #   anything else         ->  404
 #
 # The /healthz rules are the public exception (see the end of access.tf).
@@ -101,6 +102,20 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "lab" {
         ]
       ]),
       [
+        # SFTP: plain TCP to the internal NLB. ssh:// tells cloudflared to
+        # carry the SSH stream as is; no certificate is involved (SSH has
+        # its own keys). The Access token is still required.
+        {
+          hostname = local.sftp_fqdn
+          service  = "ssh://${aws_lb.sftp.dns_name}:22"
+          origin_request = {
+            access = {
+              required  = true
+              team_name = local.team_name
+              aud_tag   = [cloudflare_zero_trust_access_application.sftp.aud]
+            }
+          }
+        },
         {
           service = "http_status:404"
         },

@@ -33,6 +33,14 @@
 #                        sign-up API and confirmed lands in "allowed"
 #                        (post-confirmation trigger) and reaches site1;
 #                        it is then deleted
+#   sftp record + NLB    sftp.<zone> is a proxied CNAME to the tunnel,
+#                        the NLB is internal, its target is healthy
+#   SFTP login           key login through Access (service token) and
+#                        the tunnel: put + ls in /upload, and "/" holds
+#                        only upload (chroot)
+#   SFTP no shell        the same user asking for a command is refused
+#   SFTP needs Access    without the token, sftp.<zone> redirects to
+#                        the Access sign-in
 #   Key exchange         the edge negotiates X25519MLKEM768 (needs
 #                        OpenSSL 3.5+ here)
 #
@@ -293,13 +301,14 @@ t_status=$(jq -r '.status // "unknown"' <<<"${tunnel}")
 t_conns=$(jq '[.connections[]?] | length' <<<"${tunnel}")
 routes=$(cf_api "accounts/${account_id}/cfd_tunnel/${tunnel_id}/configurations" \
   | jq -r '[.result.config.ingress[]?.hostname // empty] | unique | join(",")')
-want=$(for s in "${sites[@]}"; do site "${s}" fqdn; done | sort | paste -sd,)
+want=$( (for s in "${sites[@]}"; do site "${s}" fqdn; done;
+  jq -r '.sftp.value.fqdn' <<<"${outputs}") | sort | paste -sd,)
 if [[ "${t_status}" != "healthy" || "${t_conns}" -eq 0 ]]; then
   detail="${t_status}, ${t_conns} connections"
 elif [[ "${routes}" != "${want}" ]]; then
   detail="routes: ${routes:-none}"
 else
-  detail="healthy, ${t_conns} conns, routes for ${sites[*]}"
+  detail="healthy, ${t_conns} conns, routes: ${sites[*]} sftp"
   ok=yes
 fi
 result "Tunnel" "${detail}" "${ok}"
@@ -597,6 +606,148 @@ aws cognito-idp admin-delete-user --user-pool-id "${pool_id}" \
 probe=""
 result "Self sign-up" "${detail}" "${ok}"
 
+# ==============================================================================
+# SFTP
+# ==============================================================================
+#
+# sftp.<zone> goes through the same tunnel to an internal NLB and the SFTP
+# server. The client side is cloudflared access ssh as the SSH
+# ProxyCommand. validate.sh signs in to Access with the service token
+# (no browser), passed in the environment, never on a command line.
+# ------------------------------------------------------------------------------
+
+sftp_fqdn=$(jq -r '.sftp.value.fqdn' <<<"${outputs}")
+sftp_user=$(jq -r '.sftp.value.user' <<<"${outputs}")
+sftp_key="keys/${sftp_user}"
+
+# ------------------------------------------------------------------------------
+# SFTP record and NLB
+# ------------------------------------------------------------------------------
+
+ok=no
+record=$(cf_api "zones/${zone_id}/dns_records?type=CNAME&name=${sftp_fqdn}" \
+  | jq '.result[0] // {}')
+nlb_scheme=$(aws elbv2 describe-load-balancers \
+  --load-balancer-arns "$(jq -r '.sftp.value.nlb_arn' <<<"${outputs}")" \
+  --query 'LoadBalancers[0].[Type,Scheme]' --output text)
+health=$(aws elbv2 describe-target-health \
+  --target-group-arn "$(jq -r '.sftp.value.target_group_arn' <<<"${outputs}")" \
+  --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text)
+if [[ "$(jq -r '.content // empty' <<<"${record}")" != "${tunnel_id}.cfargotunnel.com" \
+      || "$(jq -r '.proxied' <<<"${record}")" != "true" ]]; then
+  detail="no proxied CNAME to the tunnel"
+elif [[ "${nlb_scheme}" != $'network\tinternal' ]]; then
+  detail="NLB is ${nlb_scheme}"
+elif [[ "${health}" != "healthy" ]]; then
+  detail="SFTP server target is ${health}"
+else
+  detail="CNAME -> tunnel, internal NLB, target healthy"
+  ok=yes
+fi
+result "sftp record + NLB" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# sftp_run BATCHFILE / ssh_run COMMAND — through Access and the tunnel
+# ------------------------------------------------------------------------------
+# A known_hosts file of our own, so the server's host key (new on every
+# build) is accepted on first use without touching ~/.ssh.
+# ------------------------------------------------------------------------------
+
+export TUNNEL_SERVICE_TOKEN_ID TUNNEL_SERVICE_TOKEN_SECRET
+TUNNEL_SERVICE_TOKEN_ID=$(jq -r '.sftp.value.token_client_id' <<<"${outputs}")
+TUNNEL_SERVICE_TOKEN_SECRET=$(out sftp_token_secret)
+ssh_opts=(-i "${sftp_key}" -o IdentitiesOnly=yes -o BatchMode=yes
+  -o "UserKnownHostsFile=${work}/known_hosts"
+  -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20
+  -o "ProxyCommand=cloudflared access ssh --hostname %h")
+
+sftp_run() {
+  timeout 60 sftp "${ssh_opts[@]}" -b "$1" "${sftp_user}@${sftp_fqdn}" 2>&1
+}
+
+# ------------------------------------------------------------------------------
+# SFTP login: upload, list, and the chroot
+# ------------------------------------------------------------------------------
+# The user lands in /upload, can write there, and "/" holds nothing but
+# upload: the rest of the server does not exist for them. The test file
+# is removed again in the same session.
+# ------------------------------------------------------------------------------
+
+ok=no
+probe_file="validate-$(openssl rand -hex 3).txt"
+echo "written by validate.sh" > "${work}/${probe_file}"
+cat > "${work}/batch" <<BATCH
+pwd
+put ${work}/${probe_file} ${probe_file}
+ls -1 /
+ls -1
+rm ${probe_file}
+BATCH
+if [[ ! -f "${sftp_key}" ]]; then
+  detail="no private key at ${sftp_key}"
+  sftp_out=""
+else
+  sftp_out=$(sftp_run "${work}/batch" || true)
+fi
+root_list=$(sed -n '/^sftp> ls -1 \/$/,/^sftp> ls -1$/p' <<<"${sftp_out}" \
+  | grep -v '^sftp>' | sed 's#^/##' | paste -sd,)
+if [[ -z "${sftp_out}" ]]; then
+  [[ -f "${sftp_key}" ]] && detail="no answer through the tunnel"
+elif ! grep -q "Remote working directory: /upload" <<<"${sftp_out}"; then
+  detail="login failed: $(tail -n 1 <<<"${sftp_out}" | cut -c1-30)"
+elif ! grep -qx "${probe_file}" <<<"${sftp_out}"; then
+  detail="logged in, but the upload is missing"
+elif [[ "${root_list}" != "upload" ]]; then
+  detail="/ shows ${root_list:-nothing}: not chrooted"
+else
+  detail="key login, put + ls in /upload, / = {upload}"
+  ok=yes
+fi
+result "SFTP login" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# No shell
+# ------------------------------------------------------------------------------
+# The same user, key and path, asking for a command instead of SFTP:
+# ForceCommand internal-sftp answers with OpenSSH's refusal and nothing
+# runs.
+# ------------------------------------------------------------------------------
+
+ok=no
+shell_out=$(timeout 60 ssh "${ssh_opts[@]}" "${sftp_user}@${sftp_fqdn}" id \
+  2>&1 || true)
+if grep -q "uid=" <<<"${shell_out}"; then
+  detail="a command ran: $(grep -o 'uid=[^ ]*' <<<"${shell_out}")"
+elif grep -qi "sftp connections only" <<<"${shell_out}"; then
+  detail="refused: \"This service allows sftp ... only\""
+else
+  detail="no answer: $(tail -n 1 <<<"${shell_out}" | cut -c1-30)"
+fi
+[[ "${detail}" == refused* ]] && ok=yes
+result "SFTP no shell" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# SFTP needs Access
+# ------------------------------------------------------------------------------
+# Without a session or the token, the name answers like the web sites:
+# a redirect to the Access sign-in, which is what cloudflared would open
+# in a browser for a person.
+# ------------------------------------------------------------------------------
+
+ok=no
+read -r code location < <(curl -sS -o /dev/null --max-time 15 \
+  -w '%{http_code} %{redirect_url}\n' "https://${sftp_fqdn}/" \
+  2>/dev/null || echo "000 -")
+if [[ "${code}" == "302" \
+      && "${location}" == "https://${team}/cdn-cgi/access/login/${sftp_fqdn}"* ]]; then
+  detail="no token: 302 to the Access sign-in"
+  ok=yes
+else
+  detail="${code} -> ${location:0:30}"
+fi
+result "SFTP needs Access" "${detail}" "${ok}"
+unset TUNNEL_SERVICE_TOKEN_ID TUNNEL_SERVICE_TOKEN_SECRET
+
 # ------------------------------------------------------------------------------
 # Post-quantum key exchange, browser to edge
 # ------------------------------------------------------------------------------
@@ -631,5 +782,8 @@ if [[ ${failed} -gt 0 ]]; then
   echo "ERROR: ${failed} check(s) failed."
   exit 1
 fi
-echo "NOTE: All checks passed. ${#sites[@]} sites share one tunnel, and each is"
-echo "NOTE: reachable only through Cloudflare Access (Cognito sign-in)."
+echo "NOTE: SFTP (a browser opens for the Cognito sign-in the first time):"
+echo "NOTE:   sftp -i ${sftp_key} -o ProxyCommand=\"cloudflared access ssh --hostname %h\" ${sftp_user}@${sftp_fqdn}"
+echo ""
+echo "NOTE: All checks passed. ${#sites[@]} sites and SFTP share one tunnel, and"
+echo "NOTE: each is reachable only through Cloudflare Access."

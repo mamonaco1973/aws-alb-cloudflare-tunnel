@@ -27,7 +27,9 @@ set -euo pipefail
 source "$(dirname "$0")/lab.env"
 
 echo "NOTE: Validating that required commands are found in your PATH."
-commands=("aws" "terraform" "jq" "openssl" "curl" "dig")
+# cloudflared, sftp and ssh-keygen are for SFTP: the key pair and the
+# client side of the tunnel (validate.sh connects through it).
+commands=("aws" "terraform" "jq" "openssl" "curl" "dig" "cloudflared" "sftp" "ssh-keygen")
 
 all_found=true
 for cmd in "${commands[@]}"; do

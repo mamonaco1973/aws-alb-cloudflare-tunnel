@@ -1,4 +1,4 @@
-# Zero Trust for AWS Apps — Cloudflare Tunnel, Cloudflare Access and Amazon Cognito
+# Zero Trust for AWS Apps — Cloudflare Tunnel, Cloudflare Access and Amazon Cognito (Web and SFTP)
 
 This lab publishes **two web sites**, `site1` and `site2`, that run in
 private AWS subnets **without opening a single inbound port**. A small `cloudflared` connector inside the
@@ -12,6 +12,10 @@ your email and a Cognito trigger adds you to that group. One path is the
 exception: **`/healthz` is public** on both sites, for monitors. And
 anything **inside the VPC** gets in without a login, recognised by the NAT
 gateway's public IP.
+
+The same tunnel also carries **SFTP**: `sftp.<zone>` reaches an SFTP
+server behind an internal **Network Load Balancer** (layer 4, TCP 22), with
+one user, one key, and no view of anything outside its own directory.
 
 One `./apply.sh` builds all of it, with no console steps:
 
@@ -187,13 +191,104 @@ An IP rule trusts everything that leaves through that address. Here that
 is only this VPC's own instances, and the address is an Elastic IP that
 stays the same for the life of the lab.
 
+### SFTP through the same tunnel
+
+Web traffic is HTTP, which Cloudflare's edge understands. SFTP is SSH, raw
+TCP, so it travels differently:
+
+```
+sftp client ──ProxyCommand: cloudflared access ssh──> Cloudflare Access
+   ──> the same tunnel ──> cloudflared connector ──TCP 22──> internal NLB ──> SFTP server
+```
+
+* **The tunnel route** is `sftp.<zone>` → `ssh://<internal NLB>:22`.
+  `ssh://` tells `cloudflared` to carry the SSH stream as it is; there's no
+  certificate on this path, because SSH has its own keys. The Access token
+  check is on, as for the web routes.
+* **The client needs `cloudflared` too.** `cloudflared access ssh` is the
+  SSH `ProxyCommand`: it signs in to Access, then carries the SSH
+  connection to Cloudflare, which sends it down the tunnel. There's no
+  other way in.
+* **The NLB** is internal and layer 4: it forwards TCP 22 to the server
+  and knows nothing about SSH. Its security group admits 22 from the
+  connector only, and the server admits 22 from the NLB only.
+* **Access** has an application for `sftp.<zone>` with two policies, in
+  order: a **service token** (Service Auth) for scripts and `validate.sh`,
+  then the Cognito `allowed` group for people. A person connecting for the
+  first time gets a browser window to sign in; `cloudflared` keeps the
+  token for the session.
+
+**The user** (`sftpuser`, in `scripts/sftp.sh.tpl`):
+
+| Restriction | How |
+|---|---|
+| key only | one public key, in `/etc/ssh/authorized_keys/sftpuser` (root-owned, outside the user's view); no password is ever set, and password logins are off for everyone |
+| SFTP only | `ForceCommand internal-sftp`: no shell, no commands, no port, agent or X11 forwarding, no tunnels |
+| own directory | `ChrootDirectory /sftp/sftpuser`: that is the user's `/`, it contains only `upload/`, and the user lands in `/upload`, the one place they can write. A chroot root must be owned by root, which is why uploads go one level down. |
+| only this user | `AllowUsers sftpuser`: no other account can log in over SSH (administration is through SSM) |
+
+What the user sees, with every escape attempt failing:
+
+```
+sftp> pwd
+Remote working directory: /upload
+sftp> cd /etc
+stat remote: No such file or directory
+sftp> ls -la /
+drwxr-xr-x    ? root     root         4096 Dec 21 13:02 /.
+drwxr-xr-x    ? root     root         4096 Dec 21 13:02 /..
+drwxr-x---    ? 1001     1001         4096 Dec 21 13:07 /upload
+sftp> get /etc/passwd
+File "/etc/passwd" not found.
+sftp> put /etc/hostname /hostname-test
+dest open "/hostname-test": Permission denied
+
+$ ssh ... sftpuser@sftp.<zone> id
+This service allows sftp connections only.
+```
+
+**The key** is made by `apply.sh` on your machine with `ssh-keygen`
+(ed25519): `keys/sftpuser` and `keys/sftpuser.pub`. Terraform reads only
+the **public** key and puts it on the server, so the private key never
+enters Terraform state, the repo (`keys/` is git-ignored) or AWS. A rerun
+keeps the existing pair.
+
+**Connecting**, as a person (a browser opens for the Cognito sign-in the
+first time):
+
+```bash
+sftp -i keys/sftpuser \
+  -o ProxyCommand="cloudflared access ssh --hostname %h" \
+  sftpuser@sftp.mikes-cloudflare-labs.com
+```
+
+or with an `~/.ssh/config` entry:
+
+```
+Host sftp.mikes-cloudflare-labs.com
+  User sftpuser
+  IdentityFile ~/cloudenv/aws-alb-cloudflare-tunnel/keys/sftpuser
+  ProxyCommand cloudflared access ssh --hostname %h
+```
+
+As a script, with the service token instead of a browser (the secret comes
+from `terraform -chdir=01-lab output -raw sftp_token_secret`):
+
+```bash
+export TUNNEL_SERVICE_TOKEN_ID=<client id>  TUNNEL_SERVICE_TOKEN_SECRET=<secret>
+sftp -i keys/sftpuser -o ProxyCommand="cloudflared access ssh --hostname %h" \
+  sftpuser@sftp.mikes-cloudflare-labs.com
+```
+
 ### Why nothing is open
 
 | Security group | Inbound |
 |---|---|
 | connector | **none**; `cloudflared` only dials out (to Cloudflare on 7844, QUIC or HTTP/2) |
 | internal ALBs (both) | 443 from the connector's security group |
-| backend | 443 from the ALB's security group |
+| backends | 443 from the ALB's security group |
+| SFTP NLB | 22 from the connector's security group |
+| SFTP server | 22 from the NLB's security group |
 
 No rule names an address range, not even Cloudflare's. `validate.sh`
 check 9 proves it across the whole VPC. Compare that with putting the
@@ -368,6 +463,9 @@ post-quantum too.
 * [Terraform](https://developer.hashicorp.com/terraform/install)
 * `jq`, `dig`, `curl` and `openssl` in PATH (OpenSSL 3.5 or later for the
   post-quantum check; older versions skip it)
+* For SFTP: `ssh-keygen` and `sftp` (OpenSSH), and
+  [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
+  on the client machine
 
 `check_env.sh` checks the token, the zone, the Zero Trust organization and
 the account permissions (by reading) before anything is built.
@@ -389,11 +487,13 @@ export CLOUDFLARE_API_TOKEN=...
 `apply.sh`:
 1. `check_env.sh`: tools, AWS credentials, the token, the zone and its
    delegation, the Zero Trust team domain and the account permissions.
-2. `terraform apply` in `01-lab/` (67 resources).
-3. Waits for each site's ALB health check to report its backend healthy.
-4. Waits for Cloudflare to report the tunnel **healthy**, meaning the
+2. Makes the SFTP key pair in `keys/` if it isn't there yet.
+3. `terraform apply` in `01-lab/` (78 resources).
+4. Waits for each target group (both sites and the SFTP NLB) to report its
+   backend healthy.
+5. Waits for Cloudflare to report the tunnel **healthy**, meaning the
    connector has booted, read its token and dialed out.
-5. Runs `validate.sh`, which ends by printing both users' passwords.
+6. Runs `validate.sh`, which ends by printing both users' passwords.
 
 ## Validate
 
@@ -423,7 +523,7 @@ NOTE: Login page:   https://alb-cft-133671.auth.us-east-1.amazoncognito.com/
 7  site2 ALB           internal: private addresses only                   PASS
 8  site2 /healthz      public 200 (i-02bff22597109e8e4), /healthz/x 403   PASS
 9  No inbound          no ingress from any address range                  PASS
-10 Tunnel              healthy, 4 conns, routes for site1 site2           PASS
+10 Tunnel              healthy, 4 conns, routes: site1 site2 sftp         PASS
 11 Access gate         site1 site2 -> 302 to bold-violet-215c...          PASS
 12 From the VPC        from 100.51.190.179: site1 site2 200, no sign-in   PASS
 13 Login page          Cognito hosted login (alb-cft-133671)              PASS
@@ -431,7 +531,11 @@ NOTE: Login page:   https://alb-cft-133671.auth.us-east-1.amazoncognito.com/
 15 allowed -> site2    site2 page, no password (single sign-on)           PASS
 16 denied              signed in, Access: no access (not in group)        PASS
 17 Self sign-up        new account in allowed, reached site1              PASS
-18 Key exchange        X25519MLKEM768 at the edge                         PASS
+18 sftp record + NLB   CNAME -> tunnel, internal NLB, target healthy      PASS
+19 SFTP login          key login, put + ls in /upload, / = {upload}       PASS
+20 SFTP no shell       refused: "This service allows sftp ... only"       PASS
+21 SFTP needs Access   no token: 302 to the Access sign-in                PASS
+22 Key exchange        X25519MLKEM768 at the edge                         PASS
 
 NOTE: Create your own account on any site (Sign up on the Cognito
 NOTE: page; the code comes from no-reply@verificationemail.com),
@@ -450,7 +554,7 @@ NOTE: reachable only through Cloudflare Access (Cognito sign-in).
 | 3, 7 | site ALB | the site's ALB is `internal` |
 | 4, 8 | site /healthz | `/healthz` answers 200 with that site's JSON and no sign-in, while `/healthz/x` is refused |
 | 9 | No inbound | no security group in the VPC admits any address range |
-| 10 | Tunnel | Cloudflare reports the tunnel healthy, and its config has routes for every site |
+| 10 | Tunnel | Cloudflare reports the tunnel healthy, and its config has routes for every site and SFTP |
 | 11 | Access gate | without a session, every site redirects to the Access sign-in |
 | 12 | From the VPC | `curl` on a backend (run over SSM) leaves through the NAT gateway, and every site answers 200 with no sign-in |
 | 13 | Login page | Access hands the browser to the Cognito hosted login |
@@ -458,7 +562,11 @@ NOTE: reachable only through Cloudflare Access (Cognito sign-in).
 | 15 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
 | 16 | denied | the same sign-in ends at Access's "That account does not have access." |
 | 17 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
-| 18 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
+| 18 | sftp record + NLB | `sftp.<zone>` is a proxied CNAME to the tunnel, the NLB is internal, and its target is healthy |
+| 19 | SFTP login | with the service token and the key, through Access and the tunnel: `put` and `ls` in `/upload`, and `/` holds only `upload` (chroot) |
+| 20 | SFTP no shell | the same user asking to run a command is refused: "This service allows sftp connections only." |
+| 21 | SFTP needs Access | without the token, `sftp.<zone>` redirects to the Access sign-in |
+| 22 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
 
 Checks 13–17 drive the browser flow with `curl`. Access's sign-in page
 forwards to Cognito with JavaScript, so `validate.sh` takes the same
@@ -472,24 +580,27 @@ Cognito link from the page, as a browser would.
 
 One `terraform destroy` removes everything the lab made, in AWS and at
 Cloudflare: the VPC and everything in it, the ACM certificate, the SSM
-parameter, both sites' ALBs and backends, the Cognito pool and every account in it (including ones you
+parameter, both sites' ALBs and backends, the SFTP NLB and server, the Cognito pool and every account in it (including ones you
 signed up), the post-confirmation Lambda, the tunnel and its route, the
-Access applications, policy and identity provider, and all four DNS records.
+Access applications, policies, service token and identity provider, and all
+five DNS records.
 The zone, its other records and the Zero Trust organization are never
-touched. `CLOUDFLARE_API_TOKEN` must still be set.
+touched. `CLOUDFLARE_API_TOKEN` must still be set. The SFTP key pair in
+`keys/` stays on your machine; delete it if you don't want the next build
+to reuse it.
 
 ## Cost
 
 Per hour while the lab is up, in us-east-1:
 
-* two internal ALBs (about $0.0225 an hour each, plus a small
-  capacity-unit charge)
+* two internal ALBs and one internal NLB (about $0.0225 an hour each,
+  plus a small capacity-unit charge)
 * a NAT gateway ($0.045 an hour plus $0.045 per GB through it)
-* three `t3.micro` instances, two backends and the connector (about
-  $0.0104 an hour each), with 8 GiB volumes
+* four `t3.micro` instances, two backends, the SFTP server and the
+  connector (about $0.0104 an hour each), with 8 GiB volumes
 * a public IPv4 address for the NAT gateway ($0.005 an hour)
 
-That is roughly **$0.13 an hour**; each extra site adds an ALB and an
+That is roughly **$0.17 an hour**; each extra site adds an ALB and an
 instance, about $0.035 an hour. The ACM certificate, the SSM parameter
 (standard tier), the Lambda and Cognito (well within its free tier of
 monthly active users) cost nothing here. Cloudflare Tunnel and Access
@@ -505,11 +616,14 @@ are free on the Zero Trust Free plan, up to 50 users.
 | `01-lab/network.tf` | VPC, one public and two private subnets, NAT gateway, security groups (no inbound from any address) |
 | `01-lab/backend.tf` | Backend role (SSM only) and, per site, a private Ubuntu 26.04 NGINX instance |
 | `01-lab/alb.tf` | Per site: internal ALB, target group, `:443` listener (post-quantum policy) |
-| `01-lab/tunnel.tf` | The one tunnel, its token, two routes per site (`/healthz` without the token check, then everything else with it) and a proxied CNAME per site |
+| `01-lab/tunnel.tf` | The one tunnel, its token, two routes per site (`/healthz` without the token check, then everything else with it), the SFTP route (`ssh://` to the NLB) and a proxied CNAME per site |
 | `01-lab/connector.tf` | The token in SSM Parameter Store, the connector role and instance |
 | `01-lab/cognito.tf` | User pool with self sign-up, hosted login domain, app client for Access, the `allowed` group, two lab users |
 | `01-lab/signup.tf` | The post-confirmation Lambda that adds new accounts to `allowed`, its role and Cognito's permission to call it |
 | `01-lab/code/post_confirmation.py` | The trigger's code |
+| `01-lab/sftp.tf` | SFTP: the internal NLB, the SFTP server, their security groups, `sftp.<zone>`, its Access app, the service token and its policy |
+| `01-lab/scripts/sftp.sh.tpl` | The SFTP server's boot: the user, the chroot, the key, the sshd drop-in |
+| `keys/` | The SFTP key pair, made by `apply.sh` (git-ignored; never committed) |
 | `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site, and the two exceptions: a Bypass policy and a `/healthz` application per site, and a Service Auth policy for the NAT gateway's IP |
 | `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
 | `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, Docker and Compose, `compose.yaml` running the pinned `cloudflared` image |
@@ -541,6 +655,11 @@ are free on the Zero Trust Free plan, up to 50 users.
 * **The connector survives a reboot.** After `reboot-instances`, Docker
   restarted the container on its own and the tunnel was healthy again
   within about a minute and a half.
+* **SFTP needed no change to the tunnel or the connector** beyond one
+  more route: the same `cloudflared` carries HTTP and SSH. The SFTP
+  pieces were 11 new resources and passed on the first apply.
+* **`sftp -b` stops at the first failing command.** Prefix a batch line
+  with `-` to keep going, as the escape test above did.
 * **The first `/healthz` run failed on a check, not the lab.** The tunnel
   check compared route host names with the site list, and each site now
   has two routes. It compares the set of names now.
