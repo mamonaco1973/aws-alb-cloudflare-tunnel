@@ -34,9 +34,16 @@ data "cloudflare_zero_trust_tunnel_cloudflared_token" "lab" {
 # cloudflared reads each request's host name and takes the first rule
 # that matches:
 #
-#   site1.<zone>  ->  https://<site1's internal ALB>
-#   site2.<zone>  ->  https://<site2's internal ALB>
-#   anything else ->  404
+#   site1.<zone>/healthz  ->  site1's internal ALB, no token needed
+#   site1.<zone>          ->  https://<site1's internal ALB>
+#   site2.<zone>/healthz  ->  site2's internal ALB, no token needed
+#   site2.<zone>          ->  https://<site2's internal ALB>
+#   anything else         ->  404
+#
+# The /healthz rules are the public exception (see the end of access.tf).
+# path is a regular expression on the URL path; ^/healthz$ matches that
+# path alone, so /healthz/anything falls through to the site's main rule
+# and its token check.
 #
 # Adding a site is one more rule (plus its DNS record and Access app); the
 # tunnel, its token and the connector stay as they are.
@@ -65,20 +72,34 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "lab" {
 
   config = {
     ingress = concat(
-      [
-        for site, v in local.sites : {
-          hostname = v.fqdn
-          service  = "https://${aws_lb.alb[site].dns_name}"
-          origin_request = {
-            origin_server_name = v.fqdn
-            access = {
-              required  = true
-              team_name = local.team_name
-              aud_tag   = [cloudflare_zero_trust_access_application.lab[site].aud]
+      flatten([
+        for site, v in local.sites : [
+          # The public exception, first so it wins: exactly /healthz,
+          # no Access token required (Access bypasses this path and sends
+          # none). The certificate is still checked.
+          {
+            hostname = v.fqdn
+            path     = "^/healthz$"
+            service  = "https://${aws_lb.alb[site].dns_name}"
+            origin_request = {
+              origin_server_name = v.fqdn
             }
-          }
-        }
-      ],
+          },
+          # Everything else on the site: Access token required.
+          {
+            hostname = v.fqdn
+            service  = "https://${aws_lb.alb[site].dns_name}"
+            origin_request = {
+              origin_server_name = v.fqdn
+              access = {
+                required  = true
+                team_name = local.team_name
+                aud_tag   = [cloudflare_zero_trust_access_application.lab[site].aud]
+              }
+            }
+          },
+        ]
+      ]),
       [
         {
           service = "http_status:404"

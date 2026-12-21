@@ -8,6 +8,8 @@
 #   <site> certificate   its DNS-only validation CNAME matches, ACM says
 #                        ISSUED, and its ALB's :443 uses it
 #   <site> ALB           its ALB is internal (private addresses only)
+#   <site> /healthz      public: 200 with the site's JSON and no sign-in
+#                        (Access bypass), while /healthz/x is refused
 #
 # Then, once for the lab:
 #
@@ -214,6 +216,35 @@ for s in "${sites[@]}"; do
     detail="${scheme}"
   fi
   result "${s} ALB" "${detail}" "${ok}"
+
+  # ----------------------------------------------------------------------------
+  # /healthz: the public exception
+  # ----------------------------------------------------------------------------
+  # No cookies, no sign-in: Access bypasses this one path and the tunnel
+  # routes it without a token, so it must answer 200 with the site's own
+  # JSON. A path below it must NOT get through: Access bypasses it too,
+  # but the tunnel's /healthz rule matches that exact path only, so it
+  # falls to the site's main rule, whose token check refuses it.
+  # ----------------------------------------------------------------------------
+
+  ok=no
+  body=$(curl -sS --max-time 15 "${resolve[@]}" -w '\n%{http_code}' \
+    "https://${fqdn}/healthz" 2>/dev/null || echo "000")
+  code=${body##*$'\n'}
+  json=${body%$'\n'*}
+  below=$(curl -sS -o /dev/null --max-time 15 "${resolve[@]}" \
+    -w '%{http_code}' "https://${fqdn}/healthz/x" 2>/dev/null || echo "000")
+  if [[ "${code}" != "200" ]]; then
+    detail="/healthz answered ${code}, not 200"
+  elif [[ "$(jq -r '.site // empty' <<<"${json}" 2>/dev/null)" != "${s}" ]]; then
+    detail="/healthz 200, but not ${s}'s JSON"
+  elif [[ "${below}" == "200" ]]; then
+    detail="/healthz/x is public too (200)"
+  else
+    detail="public 200 ($(jq -r .instance <<<"${json}")), /healthz/x ${below}"
+    ok=yes
+  fi
+  result "${s} /healthz" "${detail}" "${ok}"
 done
 
 # ==============================================================================
@@ -246,7 +277,10 @@ fi
 result "No inbound" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# Tunnel: healthy, one route per site
+# Tunnel: healthy, routes for every site
+# ------------------------------------------------------------------------------
+# Each site has two routes (/healthz and the rest), so the host names are
+# compared as a set.
 # ------------------------------------------------------------------------------
 
 ok=no
@@ -255,14 +289,14 @@ tunnel=$(cf_api "accounts/${account_id}/cfd_tunnel/${tunnel_id}" \
 t_status=$(jq -r '.status // "unknown"' <<<"${tunnel}")
 t_conns=$(jq '[.connections[]?] | length' <<<"${tunnel}")
 routes=$(cf_api "accounts/${account_id}/cfd_tunnel/${tunnel_id}/configurations" \
-  | jq -r '[.result.config.ingress[]?.hostname // empty] | sort | join(",")')
+  | jq -r '[.result.config.ingress[]?.hostname // empty] | unique | join(",")')
 want=$(for s in "${sites[@]}"; do site "${s}" fqdn; done | sort | paste -sd,)
 if [[ "${t_status}" != "healthy" || "${t_conns}" -eq 0 ]]; then
   detail="${t_status}, ${t_conns} connections"
 elif [[ "${routes}" != "${want}" ]]; then
   detail="routes: ${routes:-none}"
 else
-  detail="healthy, ${t_conns} conns, ${#sites[@]} routes (${sites[*]})"
+  detail="healthy, ${t_conns} conns, routes for ${sites[*]}"
   ok=yes
 fi
 result "Tunnel" "${detail}" "${ok}"

@@ -102,7 +102,7 @@ NODES = {
     "browser":   (40, 400, 300, "purple", "globe", "Browser",
                   "https://site1|site2.<zone>"),
     "edge":      (500, 70, 480, "amber", "signpost", "Cloudflare Access",
-                  "one app per site · group allowed"),
+                  "group allowed · /healthz public"),
     "cognito":   (1080, 70, 480, "blue", "badge", "Cognito user pool",
                   "hosted login · self sign-up → group"),
     "connector": (500, 330, 480, "green", "network", "cloudflared",

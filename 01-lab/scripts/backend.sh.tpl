@@ -123,6 +123,23 @@ cat > /var/www/html/index.html <<HTML
 </html>
 HTML
 
+# ------------------------------------------------------------------------------
+# /healthz: public, no sign-in
+# ------------------------------------------------------------------------------
+# Answered by this server, through the ALB and the tunnel, to anyone:
+# Cloudflare Access has a Bypass application for exactly this path
+# (access.tf), and the tunnel routes it without the Access token check
+# (tunnel.tf). It names the site and the instance so a monitor can tell
+# which backend answered, and says nothing about the visitor.
+#
+# /health (no z) is the ALB target group's own check; it never leaves the
+# VPC.
+# ------------------------------------------------------------------------------
+
+cat > /var/www/html/healthz.json <<JSON
+{"status":"ok","site":"${site}","instance":"$${instance_id}","az":"$${az}"}
+JSON
+
 cat > /etc/nginx/sites-available/default <<'NGINX'
 server {
     listen 443 ssl default_server;
@@ -136,6 +153,12 @@ server {
     location = /health {
         access_log off;
         return 200 "ok\n";
+    }
+
+    location = /healthz {
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        try_files /healthz.json =404;
     }
 
     location / {

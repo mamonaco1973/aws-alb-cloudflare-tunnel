@@ -104,3 +104,58 @@ resource "cloudflare_zero_trust_access_application" "lab" {
     },
   ]
 }
+
+# ==============================================================================
+# THE EXCEPTION: /healthz IS PUBLIC
+# ==============================================================================
+#
+# A second, path-specific Access application on each site, for
+# <site>.<zone>/healthz only, with a Bypass policy for everyone. When
+# several Access applications match a request, Cloudflare uses the most
+# specific one, so:
+#
+#   https://<site>.<zone>/healthz        this app: Bypass, no sign-in
+#   https://<site>.<zone>/healthz/...    this app too (a path covers what
+#                                        is below it), but the tunnel
+#                                        only routes /healthz itself
+#                                        without a token (tunnel.tf), so
+#                                        anything below it is refused
+#   https://<site>.<zone>/ and the rest  the site's app above: sign-in
+#
+# Bypass means Access does not evaluate identity at all and adds no
+# Cf-Access-Jwt-Assertion header. That is why the tunnel needs its own
+# rule for this path: the site's main rule makes cloudflared demand that
+# header and would refuse /healthz.
+#
+# Keep a bypassed path to things that are safe for anyone to see: here,
+# "ok" plus the site and instance names.
+# ==============================================================================
+
+resource "cloudflare_zero_trust_access_policy" "public" {
+  account_id = local.account_id
+  name       = "alb-cft: public (bypass)"
+  decision   = "bypass"
+
+  include = [
+    {
+      everyone = {}
+    },
+  ]
+}
+
+resource "cloudflare_zero_trust_access_application" "healthz" {
+  for_each = local.sites
+
+  account_id           = local.account_id
+  name                 = "alb-cft ${each.key} /healthz (public)"
+  type                 = "self_hosted"
+  domain               = "${each.value.fqdn}/healthz"
+  app_launcher_visible = false
+
+  policies = [
+    {
+      id         = cloudflare_zero_trust_access_policy.public.id
+      precedence = 1
+    },
+  ]
+}

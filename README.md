@@ -8,7 +8,8 @@ tunnel, but only after **Cloudflare Access** has signed the visitor in. The sign
 an **Amazon Cognito** user pool, plugged into Access as an OpenID Connect
 identity provider, and only members of one Cognito group get through.
 **You can create your own account** on the Cognito sign-in page: confirm
-your email and a Cognito trigger adds you to that group.
+your email and a Cognito trigger adds you to that group. One path is the
+exception: **`/healthz` is public** on both sites, for monitors.
 
 One `./apply.sh` builds all of it, with no console steps:
 
@@ -111,6 +112,32 @@ checks exactly that.
 7. **The ALB** forwards to NGINX over HTTPS. The page shows who signed in,
    the `CF-Ray`, and the TLS version of each hop.
 
+### The exception: a public `/healthz`
+
+Every page needs a sign-in except `https://<site>.<zone>/healthz`, which
+anyone can fetch:
+
+```
+$ curl https://site1.<zone>/healthz
+{"status":"ok","site":"site1","instance":"i-0940caa6fd229d046","az":"us-east-1a"}
+```
+
+Opening one path takes changes in **three** places, because three layers
+each have to let it through:
+
+| Layer | File | What it does for `/healthz` |
+|---|---|---|
+| **Cloudflare Access**: who must sign in | `access.tf` | A second Access application per site, on `<site>.<zone>/healthz`, with a **Bypass** policy for everyone. When several apps match, Access uses the most specific, so `/healthz` skips the sign-in and every other path still uses the site's main app. Access paths match as prefixes, so `/healthz/anything` is bypassed too. |
+| **The tunnel**: which route, and is a token needed | `tunnel.tf` | A route for `hostname = <site>.<zone>`, `path = "^/healthz$"`, listed **before** the site's main route and **without** the Access token check. Bypassed requests carry no Access token, so the main route's check would refuse them. `path` is a regular expression and `cloudflared` takes the first route that matches. |
+| **NGINX**: what answers | `scripts/backend.sh.tpl` | `location = /healthz` returns a small JSON file written at boot. `/health` (no z) is the ALB's own health check and never leaves the VPC. |
+
+The two Cloudflare layers back each other up. Access bypasses everything
+under `/healthz/`, but the tunnel's route matches exactly `/healthz`, so
+`/healthz/x` falls through to the main route and its token check, and gets
+**403**. A bypassed path is open to the whole internet, so keep it to
+things that are safe for anyone to see: here, "ok" plus the site and
+instance names.
+
 ### Why nothing is open
 
 | Security group | Inbound |
@@ -120,7 +147,7 @@ checks exactly that.
 | backend | 443 from the ALB's security group |
 
 No rule names an address range, not even Cloudflare's. `validate.sh`
-check 7 proves it across the whole VPC. Compare that with putting the
+check 9 proves it across the whole VPC. Compare that with putting the
 Cloudflare proxy in front of a *public* ALB, where the ALB still has to
 accept Cloudflare's IP ranges, and anyone who also proxies through
 Cloudflare could reach it. Here the only path in is the tunnel, and the
@@ -313,7 +340,7 @@ export CLOUDFLARE_API_TOKEN=...
 `apply.sh`:
 1. `check_env.sh`: tools, AWS credentials, the token, the zone and its
    delegation, the Zero Trust team domain and the account permissions.
-2. `terraform apply` in `01-lab/` (63 resources).
+2. `terraform apply` in `01-lab/` (66 resources).
 3. Waits for each site's ALB health check to report its backend healthy.
 4. Waits for Cloudflare to report the tunnel **healthy**, meaning the
    connector has booted, read its token and dialed out.
@@ -341,18 +368,20 @@ NOTE: Login page:   https://alb-cft-133671.auth.us-east-1.amazoncognito.com/
 1  site1 record        proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
 2  site1 certificate   ISSUED 8647d293..., on the ALB, CNAME in place     PASS
 3  site1 ALB           internal: private addresses only                   PASS
-4  site2 record        proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
-5  site2 certificate   ISSUED b5b6b3fe..., on the ALB, CNAME in place     PASS
-6  site2 ALB           internal: private addresses only                   PASS
-7  No inbound          no ingress from any address range                  PASS
-8  Tunnel              healthy, 4 conns, 2 routes (site1 site2)           PASS
-9  Access gate         site1 site2 -> 302 to bold-violet-215c...          PASS
-10 Login page          Cognito hosted login (alb-cft-133671)              PASS
-11 allowed -> site1    site1 page as allowed, ALB->backend TLSv1.3        PASS
-12 allowed -> site2    site2 page, no password (single sign-on)           PASS
-13 denied              signed in, Access: no access (not in group)        PASS
-14 Self sign-up        new account in allowed, reached site1              PASS
-15 Key exchange        X25519MLKEM768 at the edge                         PASS
+4  site1 /healthz      public 200 (i-0940caa6fd229d046), /healthz/x 403   PASS
+5  site2 record        proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
+6  site2 certificate   ISSUED b5b6b3fe..., on the ALB, CNAME in place     PASS
+7  site2 ALB           internal: private addresses only                   PASS
+8  site2 /healthz      public 200 (i-02bff22597109e8e4), /healthz/x 403   PASS
+9  No inbound          no ingress from any address range                  PASS
+10 Tunnel              healthy, 4 conns, routes for site1 site2           PASS
+11 Access gate         site1 site2 -> 302 to bold-violet-215c...          PASS
+12 Login page          Cognito hosted login (alb-cft-133671)              PASS
+13 allowed -> site1    site1 page as allowed, ALB->backend TLSv1.3        PASS
+14 allowed -> site2    site2 page, no password (single sign-on)           PASS
+15 denied              signed in, Access: no access (not in group)        PASS
+16 Self sign-up        new account in allowed, reached site1              PASS
+17 Key exchange        X25519MLKEM768 at the edge                         PASS
 
 NOTE: Create your own account on any site (Sign up on the Cognito
 NOTE: page; the code comes from no-reply@verificationemail.com),
@@ -366,20 +395,21 @@ NOTE: reachable only through Cloudflare Access (Cognito sign-in).
 
 | # | Check | What it proves |
 |---|---|---|
-| 1, 4 | site record | `<site>.<zone>` is a proxied CNAME to the one tunnel |
-| 2, 5 | site certificate | the validation CNAME is DNS only with ACM's value, the certificate is `ISSUED`, and the site's ALB uses it |
-| 3, 6 | site ALB | the site's ALB is `internal` |
-| 7 | No inbound | no security group in the VPC admits any address range |
-| 8 | Tunnel | Cloudflare reports the tunnel healthy, and its config has a route for every site |
-| 9 | Access gate | without a session, every site redirects to the Access sign-in |
-| 10 | Login page | Access hands the browser to the Cognito hosted login |
-| 11 | allowed -> site1 | the full sign-in (Access, Cognito form, callback) ends on site1's page, which names the user and shows the HTTPS hops |
-| 12 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
-| 13 | denied | the same sign-in ends at Access's "That account does not have access." |
-| 14 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
-| 15 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
+| 1, 5 | site record | `<site>.<zone>` is a proxied CNAME to the one tunnel |
+| 2, 6 | site certificate | the validation CNAME is DNS only with ACM's value, the certificate is `ISSUED`, and the site's ALB uses it |
+| 3, 7 | site ALB | the site's ALB is `internal` |
+| 4, 8 | site /healthz | `/healthz` answers 200 with that site's JSON and no sign-in, while `/healthz/x` is refused |
+| 9 | No inbound | no security group in the VPC admits any address range |
+| 10 | Tunnel | Cloudflare reports the tunnel healthy, and its config has routes for every site |
+| 11 | Access gate | without a session, every site redirects to the Access sign-in |
+| 12 | Login page | Access hands the browser to the Cognito hosted login |
+| 13 | allowed -> site1 | the full sign-in (Access, Cognito form, callback) ends on site1's page, which names the user and shows the HTTPS hops |
+| 14 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
+| 15 | denied | the same sign-in ends at Access's "That account does not have access." |
+| 16 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
+| 17 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
 
-Checks 10–14 drive the browser flow with `curl`. Access's sign-in page
+Checks 12–16 drive the browser flow with `curl`. Access's sign-in page
 forwards to Cognito with JavaScript, so `validate.sh` takes the same
 Cognito link from the page, as a browser would.
 
@@ -424,12 +454,12 @@ are free on the Zero Trust Free plan, up to 50 users.
 | `01-lab/network.tf` | VPC, one public and two private subnets, NAT gateway, security groups (no inbound from any address) |
 | `01-lab/backend.tf` | Backend role (SSM only) and, per site, a private Ubuntu 26.04 NGINX instance |
 | `01-lab/alb.tf` | Per site: internal ALB, target group, `:443` listener (post-quantum policy) |
-| `01-lab/tunnel.tf` | The one tunnel, its token, a route per site (certificate and Access token checks) and a proxied CNAME per site |
+| `01-lab/tunnel.tf` | The one tunnel, its token, two routes per site (`/healthz` without the token check, then everything else with it) and a proxied CNAME per site |
 | `01-lab/connector.tf` | The token in SSM Parameter Store, the connector role and instance |
 | `01-lab/cognito.tf` | User pool with self sign-up, hosted login domain, app client for Access, the `allowed` group, two lab users |
 | `01-lab/signup.tf` | The post-confirmation Lambda that adds new accounts to `allowed`, its role and Cognito's permission to call it |
 | `01-lab/code/post_confirmation.py` | The trigger's code |
-| `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site |
+| `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site, and the public exception: a Bypass policy and a `/healthz` application per site |
 | `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
 | `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, Docker and Compose, `compose.yaml` running the pinned `cloudflared` image |
 | `01-lab/scripts/backend.sh.tpl` | A backend's ten-year self-signed certificate, NGINX on 443, and the demo page in the site's colour |
@@ -460,6 +490,9 @@ are free on the Zero Trust Free plan, up to 50 users.
 * **The connector survives a reboot.** After `reboot-instances`, Docker
   restarted the container on its own and the tunnel was healthy again
   within about a minute and a half.
+* **The first `/healthz` run failed on a check, not the lab.** The tunnel
+  check compared route host names with the site list, and each site now
+  has two routes. It compares the set of names now.
 * **Going from one site to two on the running lab** took one apply of
   about 5½ minutes (18 added, 3 changed, 8 replaced) after moving the
   single resources onto `site1` with `terraform state mv`. The tunnel, the
