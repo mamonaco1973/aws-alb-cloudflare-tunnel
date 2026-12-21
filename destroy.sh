@@ -42,7 +42,21 @@ terraform init
 
 if [[ -n "$(terraform state list 2>/dev/null)" ]]; then
   echo "NOTE: Destroying the lab in AWS and at Cloudflare."
-  terraform destroy -auto-approve
+  # Cloudflare keeps the connector's connections open for a minute or two
+  # after the instance is gone, and refuses to delete the tunnel until
+  # they close (error 1022). Everything else is gone by then, so waiting
+  # and running destroy again finishes the job.
+  for attempt in 1 2 3 4; do
+    if terraform destroy -auto-approve; then
+      break
+    fi
+    if [[ "${attempt}" -eq 4 ]]; then
+      echo "ERROR: terraform destroy failed four times; rerun destroy.sh."
+      exit 1
+    fi
+    echo "NOTE: Retrying in 60s (the tunnel may still show connections)."
+    sleep 60
+  done
 else
   echo "NOTE: 01-lab has nothing deployed."
 fi
