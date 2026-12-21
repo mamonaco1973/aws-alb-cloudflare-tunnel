@@ -12,3 +12,6 @@ __pycache__/
 
 # Lambda zips built by archive_file
 build/
+
+# Timestamped backups from terraform state mv/rm (contain secrets)
+*.tfstate.*

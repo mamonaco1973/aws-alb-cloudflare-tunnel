@@ -7,12 +7,11 @@ is silently dropped. The README pairs them with <picture>, which GitHub does
 honour.
 
   architecture-{light,dark}.svg — the browser's path: Cloudflare
-                                  Access (Cognito sign-in), the tunnel
-                                  the cloudflared connector dialed out,
-                                  the internal ALB (ACM certificate,
-                                  checked by cloudflared) and the NGINX
-                                  backend on its own self-signed
-                                  certificate.
+                                  Access (Cognito sign-in), the one
+                                  tunnel the cloudflared connector dialed
+                                  out, and per site an internal ALB (its
+                                  ACM certificate, checked by
+                                  cloudflared) and an NGINX backend.
 
 Run:  python make_diagram.py
 """
@@ -78,21 +77,22 @@ def _esc(s):
 # ==============================================================================
 #
 # The Cloudflare edge (Access) top middle, Cognito top right, the VPC
-# below. Solid edges carry the request: green from the browser through
-# Access and the tunnel to the ALB, navy from the ALB to the backend,
+# below with the connector feeding one ALB per site. Solid edges carry
+# the request: green from the browser through Access and the tunnel to
+# site1's ALB, blue to site2's, navy from each ALB to its backend,
 # whose self-signed certificate the ALB does not validate. Dashed edges
 # are the OIDC sign-in and the connector's outbound traffic. The tunnel
 # arrow points down, the way requests travel, though the connector
 # opened it from below.
 # ==============================================================================
 
-AW, AH = 1640, 740
+AW, AH = 1640, 880
 NH = 96                                    # node height
 TITLE_PX, SUB_PX, EDGE_PX = 24, 16, 16
 
 # AWS is an L: Cognito top right, everything else across the bottom. The
 # Cloudflare edge sits in its own box top middle, outside AWS.
-AWS_OUTLINE = "M1040,30 H1600 V700 H470 V280 H1040 Z"
+AWS_OUTLINE = "M1040,30 H1600 V860 H470 V280 H1040 Z"
 CF_BOX = (470, 30, 540, 220)               # x, y, w, h
 
 # id: (x, y, width, colour key, icon, title, subtitle)
@@ -100,19 +100,23 @@ NODES = {
     "admin":     (40, 70, 300, "purple", "user", "terraform apply",
                   "CLOUDFLARE_API_TOKEN"),
     "browser":   (40, 400, 300, "purple", "globe", "Browser",
-                  "https://tunnel.<zone>"),
+                  "https://site1|site2.<zone>"),
     "edge":      (500, 70, 480, "amber", "signpost", "Cloudflare Access",
-                  "policy: Cognito group allowed"),
+                  "one app per site · group allowed"),
     "cognito":   (1080, 70, 480, "blue", "badge", "Cognito user pool",
                   "hosted login · self sign-up → group"),
     "connector": (500, 330, 480, "green", "network", "cloudflared",
-                  "Docker Compose · no inbound · token from SSM"),
-    "alb":       (500, 540, 480, "green", "split", "Internal ALB :443",
-                  "ACM cert (validated at Cloudflare) · connector only"),
-    "backend":   (1080, 540, 480, "navy", "server", "NGINX :443",
-                  "self-signed, 10 years"),
-    "nat":       (1080, 330, 480, "navy", "network", "NAT gateway",
+                  "one tunnel, two routes · Docker Compose"),
+    "nat":       (1250, 330, 330, "navy", "network", "NAT gateway",
                   "the VPC's only way out"),
+    "alb1":      (500, 560, 330, "green", "split", "site1 ALB",
+                  "internal · site1 ACM cert"),
+    "alb2":      (880, 560, 330, "blue", "split", "site2 ALB",
+                  "internal · site2 ACM cert"),
+    "be1":       (500, 740, 330, "navy", "server", "NGINX site1",
+                  "self-signed, 10 years"),
+    "be2":       (880, 740, 330, "navy", "server", "NGINX site2",
+                  "self-signed, 10 years"),
 }
 
 
@@ -139,14 +143,18 @@ EDGES = {
                   "green", "HTTPS · Access session", 202, 205, "start",
                   False),
     "e_tunnel":  (f"M740,{_r('edge')[3]} V{_r('connector')[1] - 5}",
-                  "green", "tunnel (dialed out)", 752, 300, "start", False),
-    "e_egress":  (f"M{_r('connector')[2]},378 H{_r('nat')[0] - 5}", "navy",
-                  "outbound", 1030, 368, "middle", True),
-    "e_origin":  (f"M740,{_r('connector')[3]} V{_r('alb')[1] - 5}",
-                  "green", "HTTPS · ACM cert checked", 752, 500, "start",
+                  "green", "one tunnel (dialed out)", 752, 300, "start",
                   False),
-    "e_back":    (f"M{_r('alb')[2]},588 H{_r('backend')[0] - 5}", "navy",
-                  "HTTPS :443", 1030, 578, "middle", False),
+    "e_egress":  (f"M{_r('connector')[2]},378 H{_r('nat')[0] - 5}", "navy",
+                  "outbound", 1115, 368, "middle", True),
+    "e_site1":   (f"M620,{_r('connector')[3]} V{_r('alb1')[1] - 5}",
+                  "green", "site1.<zone>", 632, 500, "start", False),
+    "e_site2":   (f"M940,{_r('connector')[3]} V{_r('alb2')[1] - 5}",
+                  "blue", "site2.<zone>", 952, 500, "start", False),
+    "e_back1":   (f"M665,{_r('alb1')[3]} V{_r('be1')[1] - 5}", "navy",
+                  "HTTPS", 677, 705, "start", False),
+    "e_back2":   (f"M1045,{_r('alb2')[3]} V{_r('be2')[1] - 5}", "navy",
+                  "HTTPS", 1057, 705, "start", False),
 }
 
 
@@ -209,7 +217,7 @@ def _boundaries(t):
             f'stroke-dasharray="10 8"')
     cap = f'font-family="{FONT}" font-size="18" font-weight="600"'
     return (f'<path d="{AWS_OUTLINE}" {dash}/>'
-            f'<text x="490" y="686" {cap} fill="{t["muted"]}">'
+            f'<text x="1250" y="846" {cap} fill="{t["muted"]}">'
             f'AWS · us-east-1</text>'
             f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="14" '
             f'{dash}/>'
@@ -220,7 +228,8 @@ def _boundaries(t):
 def _legend(t):
     """Render the key for edge colours and dashes, bottom left."""
     x, y = 40, 580
-    rows = [("green", False, "the request, Access to the ALB"),
+    rows = [("green", False, "site1 request, Access to its ALB"),
+            ("blue", False, "site2 request, same tunnel"),
             ("navy", False, "HTTPS to the backend (not validated)"),
             ("muted", True, "sign-in and outbound traffic")]
     out = []
@@ -246,18 +255,18 @@ def build_architecture(t):
     """
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{AW}" '
            f'height="{AH}" viewBox="0 0 {AW} {AH}" role="img" '
-           f'aria-label="terraform apply creates a Cloudflare Tunnel, '
-           f'a Cloudflare Access application with a Cognito user pool as '
-           f'its OIDC sign-in, and the DNS records. A browser connects '
-           f'over HTTPS to Cloudflare Access, signs in at the Cognito '
-           f'hosted login, and only members of the Cognito group allowed '
-           f'get through. Cloudflare sends the request down the tunnel, '
-           f'which the cloudflared connector in a private subnet dialed '
-           f'out through the NAT gateway; the connector checks the ACM '
-           f'certificate of the internal ALB, which forwards over HTTPS to '
-           f'an NGINX backend with a ten-year self-signed certificate. '
-           f'Nothing in the VPC accepts inbound connections from the '
-           f'internet.">', "<defs>"]
+           f'aria-label="terraform apply creates one Cloudflare Tunnel '
+           f'with a route for each of two sites, an Access application '
+           f'per site with a Cognito user pool as the OIDC sign-in, and '
+           f'the DNS records. A browser connects over HTTPS to Cloudflare '
+           f'Access, signs in at the Cognito hosted login, and members of '
+           f'the Cognito group allowed get through. Cloudflare sends each '
+           f'request down the one tunnel, which the cloudflared connector '
+           f'in a private subnet dialed out through the NAT gateway; the '
+           f'connector picks the site by host name and checks that site '
+           f'internal ALB certificate, and each ALB forwards over HTTPS to '
+           f'its own NGINX backend. Nothing in the VPC accepts inbound '
+           f'connections from the internet.">', "<defs>"]
     # One marker per edge: a shared marker cannot carry per-edge colour.
     for eid, spec in EDGES.items():
         out.append(

@@ -33,17 +33,21 @@ resource "aws_iam_instance_profile" "backend" {
 # BACKEND
 # ==============================================================================
 #
-# One Ubuntu 26.04 instance running NGINX on HTTPS in a private subnet with
-# no public IP, using a ten-year self-signed certificate it makes at boot
-# (see scripts/backend.sh.tpl for why that is fine here). It serves one
-# page showing both TLS hops, and a /health path for the target group.
+# One Ubuntu 26.04 instance per site running NGINX on HTTPS in a private
+# subnet with no public IP, using a ten-year self-signed certificate it
+# makes at boot (see scripts/backend.sh.tpl for why that is fine here).
+# Each serves a page naming its site, in its own accent colour, and a
+# /health path for its target group. The sites alternate between the two
+# private subnets.
 # ==============================================================================
 
 # The AMI lookup is in main.tf, shared with the connector.
 resource "aws_instance" "backend" {
+  for_each = local.sites
+
   ami                    = data.aws_ssm_parameter.ubuntu_26_04.value
   instance_type          = var.instance_type
-  subnet_id              = aws_subnet.private_a.id
+  subnet_id              = each.value.subnet
   vpc_security_group_ids = [aws_security_group.backend.id]
   iam_instance_profile   = aws_iam_instance_profile.backend.name
 
@@ -61,15 +65,20 @@ resource "aws_instance" "backend" {
   user_data_replace_on_change = true
 
   user_data = templatefile("${path.module}/scripts/backend.sh.tpl", {
-    fqdn = local.fqdn
+    site   = each.key
+    fqdn   = each.value.fqdn
+    accent = each.value.accent
   })
 
   tags = {
-    Name = "alb-cft-backend"
+    Name = "alb-cft-${each.key}-backend"
   }
 
   # User data needs the NAT route for apt as soon as the instance boots.
-  depends_on = [aws_route_table_association.private_a]
+  depends_on = [
+    aws_route_table_association.private_a,
+    aws_route_table_association.private_b,
+  ]
 
   # A newer AMI later on should not rebuild a running lab.
   lifecycle {

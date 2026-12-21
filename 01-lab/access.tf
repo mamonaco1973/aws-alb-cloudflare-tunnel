@@ -61,13 +61,21 @@ resource "cloudflare_zero_trust_access_policy" "allowed_group" {
 }
 
 # ==============================================================================
-# THE APPLICATION
+# THE APPLICATIONS, ONE PER SITE
 # ==============================================================================
 #
-# A self-hosted app on <host>.<zone>. Every request to that name now has
-# to carry a valid Access session (the CF_Authorization cookie); without
-# one Cloudflare redirects to the login before anything reaches the
-# tunnel.
+# A self-hosted app on each <site>.<zone>. Every request to that name has
+# to carry a valid Access session for that app (its own CF_Authorization
+# cookie); without one Cloudflare redirects to the login before anything
+# reaches the tunnel.
+#
+# Both apps use the same reusable policy, so the "allowed" group opens
+# both sites. Each could have its own policy instead (a different group
+# per site); nothing else would change.
+#
+# Signing in to the second site is quick: Cognito still has a session
+# from the first, so Access is sent straight back without a password
+# prompt. Each site still gets its own Access session and token.
 #
 # allowed_idps + auto_redirect_to_identity: Cognito is the only login, so
 # Access skips its "choose a login method" page and goes straight there.
@@ -77,10 +85,12 @@ resource "cloudflare_zero_trust_access_policy" "allowed_group" {
 # ==============================================================================
 
 resource "cloudflare_zero_trust_access_application" "lab" {
+  for_each = local.sites
+
   account_id = local.account_id
-  name       = "alb-cft lab"
+  name       = "alb-cft ${each.key}"
   type       = "self_hosted"
-  domain     = local.fqdn
+  domain     = each.value.fqdn
 
   allowed_idps              = [cloudflare_zero_trust_access_identity_provider.cognito.id]
   auto_redirect_to_identity = true

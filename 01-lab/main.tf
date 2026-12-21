@@ -2,10 +2,14 @@
 # THE WHOLE LAB, IN ONE APPLY
 # ==============================================================================
 #
-#   ACM certificate, validated through a Cloudflare record   (cert.tf)
+# Two web sites, site1.<zone> and site2.<zone> (var.sites), each with its
+# own certificate, internal ALB, backend and Access application, all
+# published through ONE tunnel and ONE connector:
+#
+#   ACM certificate per site, validated at Cloudflare        (cert.tf)
 #   VPC, private subnets, NAT gateway, security groups       (network.tf)
-#   one NGINX backend on HTTPS, private subnet               (backend.tf)
-#   internal ALB, :443 with the ACM certificate              (alb.tf)
+#   NGINX backend per site, on HTTPS, private subnet         (backend.tf)
+#   internal ALB per site, :443 with its ACM certificate     (alb.tf)
 #   Cloudflare Tunnel, its route, the cloudflared connector  (tunnel.tf)
 #   Cognito user pool, app client, two lab users             (cognito.tf)
 #   Cloudflare Access: Cognito as OIDC login, app, policy    (access.tf)
@@ -13,7 +17,7 @@
 #
 # Nothing in AWS accepts a connection from the internet. The connector
 # dials out to Cloudflare and keeps the tunnel open; Cloudflare sends
-# requests for <host>.<zone> back down it, but only after Cloudflare
+# requests for each site's name back down it, but only after Cloudflare
 # Access has signed the visitor in through Cognito and the policy has
 # allowed them:
 #
@@ -62,9 +66,10 @@ variable "zone_name" {
   type        = string
 }
 
-variable "host_name" {
-  description = "Host label in front of the zone. Set in lab.env."
-  type        = string
+variable "sites" {
+  description = "Host labels of the web sites; each becomes <label>.<zone>"
+  type        = list(string)
+  default     = ["site1", "site2"]
 }
 
 variable "instance_type" {
@@ -80,7 +85,17 @@ variable "cloudflared_version" {
 }
 
 locals {
-  fqdn = "${var.host_name}.${var.zone_name}"
+  # One entry per site. Backends alternate between the two private
+  # subnets (and so the two Availability Zones); the accent colour tells
+  # the demo pages apart.
+  accents = ["#3fb950", "#58a6ff", "#d29922", "#f778ba"]
+  sites = {
+    for i, name in var.sites : name => {
+      fqdn   = "${name}.${var.zone_name}"
+      subnet = i % 2 == 0 ? aws_subnet.private_a.id : aws_subnet.private_b.id
+      accent = local.accents[i % length(local.accents)]
+    }
+  }
 
   account_id = data.cloudflare_zone.zone.account.id
 

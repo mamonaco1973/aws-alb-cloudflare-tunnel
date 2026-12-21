@@ -4,16 +4,18 @@
 #
 # One terraform apply does everything, with no manual steps:
 #
-#   1  requests an ACM certificate for <host>.<zone> and validates it
-#      through a DNS-only CNAME in the Cloudflare zone
-#   2  builds the VPC (nothing listening on the internet), the NGINX
-#      backend and the internal ALB with the certificate on :443
+#   1  requests an ACM certificate for each site (site1.<zone>,
+#      site2.<zone>) and validates it through a DNS-only CNAME in the
+#      Cloudflare zone
+#   2  builds the VPC (nothing listening on the internet) and, per site,
+#      an NGINX backend and an internal ALB with the certificate on :443
 #   3  creates the Cognito user pool, its hosted login, an app client and
 #      two lab users (one in the "allowed" group, one not)
 #   4  adds Cognito to Cloudflare Access as an OIDC login, with an
-#      application on <host>.<zone> and a policy for the "allowed" group
-#   5  creates the Cloudflare Tunnel, its route to the internal ALB, the
-#      proxied CNAME to it, and the cloudflared connector that opens it
+#      application per site and a policy for the "allowed" group
+#   5  creates ONE Cloudflare Tunnel with a route per site, a proxied
+#      CNAME per site (all to the same tunnel), and the cloudflared
+#      connector that opens it
 #
 # The script then waits for the backend to pass the health check and runs
 # validate.sh, which signs in as both users.
@@ -39,31 +41,34 @@ source ./lab.env
 # BUILD
 # ==============================================================================
 
-echo "NOTE: Building the lab: certificate, ALB, Cognito, Access, tunnel."
+echo "NOTE: Building the lab: sites, Cognito, Access, one tunnel."
 
 cd 01-lab
 terraform init
 terraform apply -auto-approve
 
-tg_arn=$(terraform output -raw target_group_arn)
+# site<TAB>target group ARN, one line per site.
+targets=$(terraform output -json sites \
+  | jq -r 'to_entries[] | "\(.key)\t\(.value.target_group_arn)"')
 cd ..
 
 # ==============================================================================
-# WAIT FOR THE BACKEND
+# WAIT FOR THE BACKENDS
 # ==============================================================================
 #
 # A healthy target proves NGINX finished its user data and that the ALB
-# can reach it. The waiter polls for up to 10 minutes.
+# can reach it. The waiter polls for up to 10 minutes per site.
 # ==============================================================================
 
-echo "NOTE: Waiting for the backend to pass the ALB health check."
-
-if ! aws elbv2 wait target-in-service --target-group-arn "${tg_arn}"; then
-  echo "ERROR: The target group has no healthy target."
-  aws elbv2 describe-target-health --target-group-arn "${tg_arn}" \
-    --query "TargetHealthDescriptions[].TargetHealth" --output table
-  exit 1
-fi
+while IFS=$'\t' read -r site tg_arn; do
+  echo "NOTE: Waiting for ${site}'s backend to pass the ALB health check."
+  if ! aws elbv2 wait target-in-service --target-group-arn "${tg_arn}"; then
+    echo "ERROR: ${site}'s target group has no healthy target."
+    aws elbv2 describe-target-health --target-group-arn "${tg_arn}" \
+      --query "TargetHealthDescriptions[].TargetHealth" --output table
+    exit 1
+  fi
+done <<<"${targets}"
 
 # ==============================================================================
 # WAIT FOR THE TUNNEL

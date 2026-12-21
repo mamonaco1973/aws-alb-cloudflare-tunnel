@@ -28,25 +28,35 @@ data "cloudflare_zero_trust_tunnel_cloudflared_token" "lab" {
 }
 
 # ==============================================================================
-# ROUTING: <host>.<zone> -> THE INTERNAL ALB
+# ROUTING: ONE RULE PER SITE, ALL ON THIS ONE TUNNEL
 # ==============================================================================
 #
-# service             where cloudflared sends the request: the internal
-#                     ALB's own DNS name, which resolves to private
-#                     addresses inside the VPC.
+# cloudflared reads each request's host name and takes the first rule
+# that matches:
+#
+#   site1.<zone>  ->  https://<site1's internal ALB>
+#   site2.<zone>  ->  https://<site2's internal ALB>
+#   anything else ->  404
+#
+# Adding a site is one more rule (plus its DNS record and Access app); the
+# tunnel, its token and the connector stay as they are.
+#
+# For each rule:
+#
+# service             where cloudflared sends the request: that site's
+#                     internal ALB, by its own DNS name, which resolves
+#                     to private addresses inside the VPC.
 # origin_server_name  the name cloudflared asks for (SNI) and checks the
 #                     ALB's certificate against. The ALB's DNS name is
-#                     not on the ACM certificate; <host>.<zone> is. TLS
+#                     not on the ACM certificate; <site>.<zone> is. TLS
 #                     verification stays on (no_tls_verify is false), so
 #                     a wrong or expired certificate is refused.
 # access              cloudflared itself requires a valid Access token
-#                     (Cf-Access-Jwt-Assertion) for this application on
-#                     every request, and refuses the rest. Access already
-#                     blocks unauthenticated visitors at the edge; this
-#                     makes the origin check it too.
+#                     (Cf-Access-Jwt-Assertion) for THAT site's Access
+#                     application on every request, and refuses the rest.
+#                     A token for site1 does not open site2.
 #
-# The last rule is the required catch-all: any other host name that
-# reaches this tunnel gets a 404.
+# The last rule is the required catch-all.
 # ==============================================================================
 
 resource "cloudflare_zero_trust_tunnel_cloudflared_config" "lab" {
@@ -54,42 +64,49 @@ resource "cloudflare_zero_trust_tunnel_cloudflared_config" "lab" {
   tunnel_id  = cloudflare_zero_trust_tunnel_cloudflared.lab.id
 
   config = {
-    ingress = [
-      {
-        hostname = local.fqdn
-        service  = "https://${aws_lb.alb.dns_name}"
-        origin_request = {
-          origin_server_name = local.fqdn
-          access = {
-            required  = true
-            team_name = local.team_name
-            aud_tag   = [cloudflare_zero_trust_access_application.lab.aud]
+    ingress = concat(
+      [
+        for site, v in local.sites : {
+          hostname = v.fqdn
+          service  = "https://${aws_lb.alb[site].dns_name}"
+          origin_request = {
+            origin_server_name = v.fqdn
+            access = {
+              required  = true
+              team_name = local.team_name
+              aud_tag   = [cloudflare_zero_trust_access_application.lab[site].aud]
+            }
           }
         }
-      },
-      {
-        service = "http_status:404"
-      },
-    ]
+      ],
+      [
+        {
+          service = "http_status:404"
+        },
+      ],
+    )
   }
 }
 
 # ==============================================================================
-# THE PUBLIC NAME
+# THE PUBLIC NAMES
 # ==============================================================================
 #
-# <host>.<zone> CNAME <tunnel id>.cfargotunnel.com, proxied. Only a
-# proxied record works for a tunnel: cfargotunnel.com names do not
-# resolve to anything on the public internet. Cloudflare's edge answers
-# for the name and forwards the request down the tunnel.
+# <site>.<zone> CNAME <tunnel id>.cfargotunnel.com, proxied, for every
+# site: all of them point at the SAME tunnel. Only a proxied record works
+# for a tunnel: cfargotunnel.com names do not resolve to anything on the
+# public internet. Cloudflare's edge answers for the name and forwards the
+# request down the tunnel, where the rule above picks the site.
 # ==============================================================================
 
 resource "cloudflare_dns_record" "app" {
+  for_each = local.sites
+
   zone_id = data.cloudflare_zone.zone.zone_id
-  name    = local.fqdn
+  name    = each.value.fqdn
   type    = "CNAME"
   content = "${cloudflare_zero_trust_tunnel_cloudflared.lab.id}.cfargotunnel.com"
   ttl     = 1
   proxied = true
-  comment = "Tunnel for the aws-alb-cloudflare-tunnel lab"
+  comment = "${each.key} of the aws-alb-cloudflare-tunnel lab"
 }

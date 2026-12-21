@@ -43,7 +43,7 @@ apt-get install -y nginx openssl
 
 mkdir -p /etc/nginx/ssl
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-  -subj "/CN=alb-cft-backend/O=alb-cft lab (self-signed backend)" \
+  -subj "/CN=alb-cft-${site}-backend/O=alb-cft lab (self-signed backend)" \
   -keyout /etc/nginx/ssl/backend.key -out /etc/nginx/ssl/backend.crt
 chmod 600 /etc/nginx/ssl/backend.key
 
@@ -78,7 +78,7 @@ cat > /var/www/html/index.html <<HTML
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>alb-cft backend</title>
+<title>alb-cft ${site}</title>
 <style>
   body { margin: 0; min-height: 100vh; display: flex; align-items: flex-start;
          justify-content: center; background: #0d1117; color: #e6edf3;
@@ -88,10 +88,10 @@ cat > /var/www/html/index.html <<HTML
      and the host name stays on one line (the page is shown on video). */
   main { width: 92vw; padding: 3vw 0; }
   h1 { font-size: max(24px, 4.4vw); margin: 0 0 1vw; white-space: nowrap; }
-  .lock { color: #3fb950; }
+  .lock { color: ${accent}; }
   p { font-size: max(15px, 1.6vw); color: #8b949e; line-height: 1.5; }
   .flow { font-size: max(16px, 1.9vw); margin: 2vw 0; color: #e6edf3; }
-  .flow b { color: #3fb950; }
+  .flow b { color: ${accent}; }
   table { border-collapse: collapse; font-size: max(15px, 1.5vw); }
   td { padding: 6px 32px 6px 0; }
   td:first-child { color: #8b949e; }
@@ -108,6 +108,7 @@ cat > /var/www/html/index.html <<HTML
      <b>&mdash;tunnel&rarr;</b> cloudflared <b>&mdash;HTTPS (ACM)&rarr;</b>
      internal ALB <b>&mdash;HTTPS (self-signed)&rarr;</b> this server</div>
   <table>
+    <tr><td>Site (one of several on the same tunnel)</td><td id="site">${site}</td></tr>
     <tr><td>Signed in as</td><td id="user"><!--email_off-->@USER@<!--/email_off--></td></tr>
     <tr><td>Cloudflare request (CF-Ray)</td><td id="cf_ray">@CF_RAY@</td></tr>
     <tr><td>cloudflared reached the ALB over</td><td id="proto">@PROTO@</td></tr>

@@ -1,10 +1,10 @@
-# Zero Trust for an AWS App — Cloudflare Tunnel, Cloudflare Access and Amazon Cognito
+# Zero Trust for AWS Apps — Cloudflare Tunnel, Cloudflare Access and Amazon Cognito
 
-This lab publishes a web app that runs in private AWS subnets **without
-opening a single inbound port**. A small `cloudflared` connector inside the
+This lab publishes **two web sites**, `site1` and `site2`, that run in
+private AWS subnets **without opening a single inbound port**. A small `cloudflared` connector inside the
 VPC dials *out* to Cloudflare and holds a **Cloudflare Tunnel** open.
-Cloudflare sends requests for the app's name back down that tunnel, but
-only after **Cloudflare Access** has signed the visitor in. The sign-in is
+Cloudflare sends requests for both sites' names back down that **one**
+tunnel, but only after **Cloudflare Access** has signed the visitor in. The sign-in is
 an **Amazon Cognito** user pool, plugged into Access as an OpenID Connect
 identity provider, and only members of one Cognito group get through.
 **You can create your own account** on the Cognito sign-in page: confirm
@@ -12,42 +12,80 @@ your email and a Cognito trigger adds you to that group.
 
 One `./apply.sh` builds all of it, with no console steps:
 
-* **An ACM certificate** for `tunnel.<your zone>`, validated through a
-  DNS-only CNAME that Terraform writes into the Cloudflare zone.
-* **A VPC with nothing listening on the internet:** an **internal** ALB
-  with the ACM certificate and AWS's post-quantum TLS policy, an NGINX
-  backend on HTTPS with its own self-signed certificate, and the
-  `cloudflared` connector. They are all in private subnets, and the NAT
-  gateway is their only way out.
+* **An ACM certificate per site**, for `site1.<your zone>` and
+  `site2.<your zone>`, each validated through a DNS-only CNAME that
+  Terraform writes into the Cloudflare zone.
+* **A VPC with nothing listening on the internet:** per site, an
+  **internal** ALB with that site's certificate and AWS's post-quantum TLS
+  policy and an NGINX backend on HTTPS with its own self-signed
+  certificate; plus one `cloudflared` connector for both. They are all in
+  private subnets, and the NAT gateway is their only way out.
 * **A Cognito user pool** with its hosted login page and **self sign-up**,
   an app client for Access, a group named `allowed`, a post-confirmation
   Lambda that adds every new account to that group, and two lab users: one
   in the group and one not.
 * **Cloudflare Access**, with Cognito as the identity provider, an
-  application on `tunnel.<your zone>` and a policy that admits the
+  application per site, and one policy, shared by both, that admits the
   `allowed` group.
-* **The Cloudflare Tunnel**, its route to the internal ALB, a proxied
-  CNAME to it, and the tunnel token in SSM Parameter Store for the
-  connector.
+* **One Cloudflare Tunnel** with a route per site, a proxied CNAME per
+  site (both pointing at the same tunnel), and the tunnel token in SSM
+  Parameter Store for the connector.
 
 `./apply.sh` then runs **`./validate.sh`**, which checks all of it and
 signs in through the real browser flow as both users. The one in the group
-gets the page; the other is turned away. It also signs up a throwaway
+gets site1, then site2 without typing the password again; the other is
+turned away. It also signs up a throwaway
 account, checks that it gets in, and deletes it. `./destroy.sh` removes
 everything.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="architecture-dark.svg">
-  <img alt="terraform apply creates a Cloudflare Tunnel, a Cloudflare Access application with a Cognito user pool as its OIDC sign-in, and the DNS records. A browser connects over HTTPS to Cloudflare Access, signs in at the Cognito hosted login, and only members of the Cognito group allowed get through. Cloudflare sends the request down the tunnel, which the cloudflared connector in a private subnet dialed out through the NAT gateway; the connector checks the ACM certificate of the internal ALB, which forwards over HTTPS to an NGINX backend with a ten-year self-signed certificate. Nothing in the VPC accepts inbound connections from the internet." src="architecture-light.svg">
+  <img alt="terraform apply creates one Cloudflare Tunnel with a route for each of two sites, an Access application per site with a Cognito user pool as the OIDC sign-in, and the DNS records. A browser connects over HTTPS to Cloudflare Access, signs in at the Cognito hosted login, and members of the Cognito group allowed get through. Cloudflare sends each request down the one tunnel, which the cloudflared connector in a private subnet dialed out through the NAT gateway; the connector picks the site by host name and checks that site's internal ALB certificate, and each ALB forwards over HTTPS to its own NGINX backend. Nothing in the VPC accepts inbound connections from the internet." src="architecture-light.svg">
 </picture>
 
 Regenerate the diagrams with `python make_diagram.py`.
 
 ## How it fits together
 
+### Two sites, one tunnel
+
+| | site1 | site2 |
+|---|---|---|
+| URL | `https://site1.<zone>/` | `https://site2.<zone>/` |
+| DNS | CNAME → `<tunnel-id>.cfargotunnel.com` | CNAME → **the same** `<tunnel-id>.cfargotunnel.com` |
+| Tunnel route | `site1.<zone>` → site1's ALB | `site2.<zone>` → site2's ALB |
+| Certificate | ACM, `site1.<zone>` | ACM, `site2.<zone>` |
+| Internal ALB and NGINX | its own (green page) | its own (blue page) |
+| Access application | its own, same policy | its own, same policy |
+| Connector, tunnel token, Cognito | shared | shared |
+
+Both names point at the same tunnel. Cloudflare sends every request for
+either name down it, and `cloudflared` looks at the **host name** and takes
+the first route that matches:
+
+```hcl
+ingress = [
+  { hostname = "site1.<zone>", service = "https://<site1's internal ALB>", ... },
+  { hostname = "site2.<zone>", service = "https://<site2's internal ALB>", ... },
+  { service  = "http_status:404" },        # any other name
+]
+```
+
+In Terraform the sites are one list, `sites = ["site1", "site2"]` in
+`01-lab/main.tf`, and everything per site is a `for_each` over it. Adding
+`site3` is one more entry in that list: Terraform adds its certificate,
+ALB, backend, route, DNS record and Access app, and the tunnel and
+connector stay as they are.
+
+**Single sign-on comes for free.** Each site is its own Access application
+with its own session, so the first visit to `site2` still goes through
+Access and Cognito. But Cognito remembers you from `site1` and sends you
+straight back, so you never see the password form again. `validate.sh`
+checks exactly that.
+
 ### What a visitor goes through
 
-1. **`https://tunnel.<zone>/`** resolves to Cloudflare's edge. The record
+1. **`https://site1.<zone>/`** resolves to Cloudflare's edge. The record
    is a proxied CNAME to `<tunnel-id>.cfargotunnel.com`, a name that only
    exists inside Cloudflare.
 2. **Access** sees no session and redirects to its sign-in page on your
@@ -61,15 +99,15 @@ Regenerate the diagrams with `python make_diagram.py`.
    verifier) for Cognito's ID token, reads `email` and `cognito:groups`
    from it, and evaluates the policy. `allowed@<zone>` is in the
    `allowed` group, so Access sets its `CF_Authorization` session cookie
-   on `tunnel.<zone>` and sends the browser back. `denied@<zone>` signs
+   on `site1.<zone>` and sends the browser back. `denied@<zone>` signs
    in just as successfully and is shown "That account does not have
    access."
 5. **Cloudflare** forwards the request down the tunnel, adding
    `Cf-Access-Jwt-Assertion` (a signed token for this app) and
    `Cf-Access-Authenticated-User-Email`.
 6. **`cloudflared`** checks that token itself, then connects to the
-   internal ALB over HTTPS and checks the ALB's ACM certificate against
-   `tunnel.<zone>`.
+   route for `site1.<zone>`, connects to site1's internal ALB over HTTPS,
+   and checks that ALB's ACM certificate against `site1.<zone>`.
 7. **The ALB** forwards to NGINX over HTTPS. The page shows who signed in,
    the `CF-Ray`, and the TLS version of each hop.
 
@@ -78,43 +116,44 @@ Regenerate the diagrams with `python make_diagram.py`.
 | Security group | Inbound |
 |---|---|
 | connector | **none**; `cloudflared` only dials out (to Cloudflare on 7844, QUIC or HTTP/2) |
-| internal ALB | 443 from the connector's security group |
+| internal ALBs (both) | 443 from the connector's security group |
 | backend | 443 from the ALB's security group |
 
 No rule names an address range, not even Cloudflare's. `validate.sh`
-check 6 proves it across the whole VPC. Compare that with putting the
+check 7 proves it across the whole VPC. Compare that with putting the
 Cloudflare proxy in front of a *public* ALB, where the ALB still has to
 accept Cloudflare's IP ranges, and anyone who also proxies through
 Cloudflare could reach it. Here the only path in is the tunnel, and the
-tunnel only carries requests that Access signed for this app.
+tunnel only carries requests that Access signed for each site's app.
 
 ### Two checks at the origin, not just the edge
 
-The tunnel's route, in `tunnel.tf`, does two things beyond forwarding:
+Each of the tunnel's routes, in `tunnel.tf`, does two things beyond
+forwarding:
 
 ```hcl
 origin_request = {
-  origin_server_name = local.fqdn          # SNI + certificate name check
+  origin_server_name = v.fqdn              # SNI + certificate name check
   access = {
     required  = true                       # refuse requests without a valid
-    team_name = local.team_name            # Access token for this app
-    aud_tag   = [cloudflare_zero_trust_access_application.lab.aud]
+    team_name = local.team_name            # Access token for THIS site's app
+    aud_tag   = [cloudflare_zero_trust_access_application.lab[site].aud]
   }
 }
 ```
 
 * **The ACM certificate still matters.** The connector reaches the ALB by
   its internal DNS name, which isn't on the certificate, so it asks for
-  `tunnel.<zone>` instead and verifies the certificate against that. TLS
+  `<site>.<zone>` instead and verifies the certificate against that. TLS
   verification stays on: a wrong or expired certificate is refused.
 * **`cloudflared` verifies the Access token** on every request, against
-  your team's signing keys and this application's audience tag. Even a
-  misconfigured Access policy at the edge couldn't deliver an unsigned
-  request to the ALB.
+  your team's signing keys and that site's application audience tag. Even
+  a misconfigured Access policy at the edge couldn't deliver an unsigned
+  request to an ALB, and a token for `site1` doesn't open `site2`.
 
 ### Creating your own account
 
-1. Open `https://tunnel.<zone>/` in a private window. Access sends you to
+1. Open `https://site1.<zone>/` (or `site2`) in a private window. Access sends you to
    the Cognito sign-in page.
 2. Click **Sign up**, enter your email address and a password (at least 12
    characters, with upper case, lower case and a number).
@@ -225,7 +264,7 @@ tunnel, and Cloudflare spreads requests across them.
 ### Post-quantum TLS
 
 Cloudflare's edge negotiates hybrid **`X25519MLKEM768`** with current
-browsers (`validate.sh` check 12 proves it). The internal ALB uses
+browsers (`validate.sh` checks it). The internal ALB uses
 `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`, and `cloudflared`, a Go
 program, offers ML-KEM by default, so the connector-to-ALB hop can be
 post-quantum too.
@@ -235,7 +274,8 @@ post-quantum too.
 * [An AWS Account](https://aws.amazon.com/console/)
 * A **domain whose DNS is hosted at Cloudflare** (an active zone). This lab
   uses `mikes-cloudflare-labs.com`; set `ZONE_NAME` in `lab.env` to use
-  your own. `HOST_NAME` (default `tunnel`) is the label in front of it.
+  your own. The sites are `site1.<zone>` and `site2.<zone>`; change the
+  `sites` list in `01-lab/main.tf` for other names or more sites.
 * **Cloudflare Zero Trust set up** on the account, once, in the dashboard:
   **Zero Trust**, pick a team name, choose the **Free** plan (up to 50
   users). The team name becomes `<team>.cloudflareaccess.com`.
@@ -273,8 +313,8 @@ export CLOUDFLARE_API_TOKEN=...
 `apply.sh`:
 1. `check_env.sh`: tools, AWS credentials, the token, the zone and its
    delegation, the Zero Trust team domain and the account permissions.
-2. `terraform apply` in `01-lab/` (53 resources).
-3. Waits for the ALB's health check to report the backend healthy.
+2. `terraform apply` in `01-lab/` (63 resources).
+3. Waits for each site's ALB health check to report its backend healthy.
 4. Waits for Cloudflare to report the tunnel **healthy**, meaning the
    connector has booted, read its token and dialed out.
 5. Runs `validate.sh`, which ends by printing both users' passwords.
@@ -290,56 +330,56 @@ export CLOUDFLARE_API_TOKEN=...
 Cloudflare Tunnel + Access + Cognito Lab - Validation Output
 ============================================================
 
-NOTE: Site:         https://tunnel.mikes-cloudflare-labs.com/
+NOTE: site1:        https://site1.mikes-cloudflare-labs.com/
+NOTE: site2:        https://site2.mikes-cloudflare-labs.com/
+NOTE: Tunnel:       84fdb892-50d4-4139-a911-df3c3b97a6e5 (one, shared)
 NOTE: Team domain:  bold-violet-215c.cloudflareaccess.com
 NOTE: Login page:   https://alb-cft-133671.auth.us-east-1.amazoncognito.com/
-NOTE: Tunnel:       84fdb892-50d4-4139-a911-df3c3b97a6e5
-NOTE: ALB:          internal-alb-cft-975047437.us-east-1.elb.amazonaws.com
-NOTE: Certificate:  313e96af-4e9f-43ac-84d1-040d13b57ba0
 
 #  Check               Result                                             Status
 -- ------------------  -------------------------------------------------  ------
-1  Site record         proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
-2  Validation CNAME    DNS only, matches what ACM expects                 PASS
-3  ACM status          ISSUED                                             PASS
-4  Listener cert       ACM certificate 313e96af...                        PASS
-5  Internal ALB        internal: private addresses only                   PASS
-6  No inbound          no ingress from any address range                  PASS
-7  Tunnel              healthy, 4 connections (iad02,iad03,iad23,iad24)   PASS
-8  Access gate         302 to bold-violet-215c.../cdn-cgi/access/login    PASS
-9  Login page          Cognito hosted login (alb-cft-133671)              PASS
-10 allowed user        backend page as allowed, ALB->backend TLSv1.3      PASS
-11 denied user         signed in, Access: no access (not in group)        PASS
-12 Self sign-up        new account in allowed, reached the page           PASS
-13 Key exchange        X25519MLKEM768 at the edge                         PASS
+1  site1 record        proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
+2  site1 certificate   ISSUED 8647d293..., on the ALB, CNAME in place     PASS
+3  site1 ALB           internal: private addresses only                   PASS
+4  site2 record        proxied CNAME -> 84fdb892....cfargotunnel.com      PASS
+5  site2 certificate   ISSUED b5b6b3fe..., on the ALB, CNAME in place     PASS
+6  site2 ALB           internal: private addresses only                   PASS
+7  No inbound          no ingress from any address range                  PASS
+8  Tunnel              healthy, 4 conns, 2 routes (site1 site2)           PASS
+9  Access gate         site1 site2 -> 302 to bold-violet-215c...          PASS
+10 Login page          Cognito hosted login (alb-cft-133671)              PASS
+11 allowed -> site1    site1 page as allowed, ALB->backend TLSv1.3        PASS
+12 allowed -> site2    site2 page, no password (single sign-on)           PASS
+13 denied              signed in, Access: no access (not in group)        PASS
+14 Self sign-up        new account in allowed, reached site1              PASS
+15 Key exchange        X25519MLKEM768 at the edge                         PASS
 
-NOTE: Create your own account at https://tunnel.mikes-cloudflare-labs.com/ (Sign up on the
-NOTE: Cognito page; the code comes from no-reply@verificationemail.com),
+NOTE: Create your own account on any site (Sign up on the Cognito
+NOTE: page; the code comes from no-reply@verificationemail.com),
 NOTE: or sign in with:
 NOTE:   allowed@mikes-cloudflare-labs.com  <password>  (allowed)
 NOTE:   denied@mikes-cloudflare-labs.com   <password>  (denied)
 
-NOTE: All checks passed. https://tunnel.mikes-cloudflare-labs.com/ is reachable only through
-NOTE: Cloudflare Access (Cognito sign-in) and the tunnel.
+NOTE: All checks passed. 2 sites share one tunnel, and each is
+NOTE: reachable only through Cloudflare Access (Cognito sign-in).
 ```
 
 | # | Check | What it proves |
 |---|---|---|
-| 1 | Site record | `tunnel.<zone>` is a proxied CNAME to the tunnel |
-| 2 | Validation CNAME | the validation record is DNS only, with the value ACM expects (needed for renewals) |
-| 3 | ACM status | the certificate is `ISSUED` |
-| 4 | Listener cert | the ALB's `:443` uses it |
-| 5 | Internal ALB | the ALB's scheme is `internal` |
-| 6 | No inbound | no security group in the VPC admits any address range |
-| 7 | Tunnel | Cloudflare reports the tunnel healthy, with the connector's connections and the data centers they reach |
-| 8 | Access gate | without a session, the site redirects to the Access sign-in |
-| 9 | Login page | Access hands the browser to the Cognito hosted login |
-| 10 | allowed user | the full sign-in (Access, Cognito form, callback) ends on the backend page, which names the user and shows the HTTPS hops |
-| 11 | denied user | the same sign-in ends at Access's "That account does not have access." |
-| 12 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches the page; it's deleted afterwards |
-| 13 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
+| 1, 4 | site record | `<site>.<zone>` is a proxied CNAME to the one tunnel |
+| 2, 5 | site certificate | the validation CNAME is DNS only with ACM's value, the certificate is `ISSUED`, and the site's ALB uses it |
+| 3, 6 | site ALB | the site's ALB is `internal` |
+| 7 | No inbound | no security group in the VPC admits any address range |
+| 8 | Tunnel | Cloudflare reports the tunnel healthy, and its config has a route for every site |
+| 9 | Access gate | without a session, every site redirects to the Access sign-in |
+| 10 | Login page | Access hands the browser to the Cognito hosted login |
+| 11 | allowed -> site1 | the full sign-in (Access, Cognito form, callback) ends on site1's page, which names the user and shows the HTTPS hops |
+| 12 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
+| 13 | denied | the same sign-in ends at Access's "That account does not have access." |
+| 14 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
+| 15 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
 
-Checks 9–12 drive the browser flow with `curl`. Access's sign-in page
+Checks 10–14 drive the browser flow with `curl`. Access's sign-in page
 forwards to Cognito with JavaScript, so `validate.sh` takes the same
 Cognito link from the page, as a browser would.
 
@@ -351,9 +391,9 @@ Cognito link from the page, as a browser would.
 
 One `terraform destroy` removes everything the lab made, in AWS and at
 Cloudflare: the VPC and everything in it, the ACM certificate, the SSM
-parameter, the Cognito pool and every account in it (including ones you
+parameter, both sites' ALBs and backends, the Cognito pool and every account in it (including ones you
 signed up), the post-confirmation Lambda, the tunnel and its route, the
-Access application, policy and identity provider, and both DNS records.
+Access applications, policy and identity provider, and all four DNS records.
 The zone, its other records and the Zero Trust organization are never
 touched. `CLOUDFLARE_API_TOKEN` must still be set.
 
@@ -361,35 +401,38 @@ touched. `CLOUDFLARE_API_TOKEN` must still be set.
 
 Per hour while the lab is up, in us-east-1:
 
-* an internal ALB (about $0.0225 an hour, plus a small capacity-unit charge)
+* two internal ALBs (about $0.0225 an hour each, plus a small
+  capacity-unit charge)
 * a NAT gateway ($0.045 an hour plus $0.045 per GB through it)
-* two `t3.micro` instances (about $0.0104 an hour each) with 8 GiB volumes
+* three `t3.micro` instances, two backends and the connector (about
+  $0.0104 an hour each), with 8 GiB volumes
 * a public IPv4 address for the NAT gateway ($0.005 an hour)
 
-That is roughly **$0.10 an hour**. The ACM certificate, the SSM parameter
+That is roughly **$0.13 an hour**; each extra site adds an ALB and an
+instance, about $0.035 an hour. The ACM certificate, the SSM parameter
 (standard tier), the Lambda and Cognito (well within its free tier of
-monthly active users) cost nothing here. Cloudflare Tunnel and Access are free on the Zero
-Trust Free plan, up to 50 users.
+monthly active users) cost nothing here. Cloudflare Tunnel and Access
+are free on the Zero Trust Free plan, up to 50 users.
 
 ## Files
 
 | Path | Purpose |
 |------|---------|
-| `lab.env` | `ZONE_NAME` and `HOST_NAME`, sourced by the scripts and passed to Terraform |
-| `01-lab/main.tf` | Providers (AWS, Cloudflare, random), inputs, zone and Zero Trust organization lookups |
-| `01-lab/cert.tf` | The ACM certificate, its DNS-only validation record at Cloudflare, the wait for `ISSUED` |
+| `lab.env` | `ZONE_NAME`, sourced by the scripts and passed to Terraform |
+| `01-lab/main.tf` | Providers (AWS, Cloudflare, random, archive), inputs including the `sites` list, zone and Zero Trust organization lookups |
+| `01-lab/cert.tf` | Per site: the ACM certificate, its DNS-only validation record at Cloudflare, the wait for `ISSUED` |
 | `01-lab/network.tf` | VPC, one public and two private subnets, NAT gateway, security groups (no inbound from any address) |
-| `01-lab/backend.tf` | Backend role (SSM only) and the private Ubuntu 26.04 NGINX instance |
-| `01-lab/alb.tf` | Internal ALB, target group, `:443` listener (post-quantum policy) |
-| `01-lab/tunnel.tf` | The tunnel, its token, its route to the ALB (certificate and Access token checks) and the proxied CNAME |
+| `01-lab/backend.tf` | Backend role (SSM only) and, per site, a private Ubuntu 26.04 NGINX instance |
+| `01-lab/alb.tf` | Per site: internal ALB, target group, `:443` listener (post-quantum policy) |
+| `01-lab/tunnel.tf` | The one tunnel, its token, a route per site (certificate and Access token checks) and a proxied CNAME per site |
 | `01-lab/connector.tf` | The token in SSM Parameter Store, the connector role and instance |
 | `01-lab/cognito.tf` | User pool with self sign-up, hosted login domain, app client for Access, the `allowed` group, two lab users |
 | `01-lab/signup.tf` | The post-confirmation Lambda that adds new accounts to `allowed`, its role and Cognito's permission to call it |
 | `01-lab/code/post_confirmation.py` | The trigger's code |
-| `01-lab/access.tf` | Cognito as an OIDC identity provider, the group policy, the Access application |
+| `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site |
 | `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
 | `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, Docker and Compose, `compose.yaml` running the pinned `cloudflared` image |
-| `01-lab/scripts/backend.sh.tpl` | The backend's ten-year self-signed certificate, NGINX on 443, and the demo page |
+| `01-lab/scripts/backend.sh.tpl` | A backend's ten-year self-signed certificate, NGINX on 443, and the demo page in the site's colour |
 | `check_env.sh` | Tools, AWS login, the Cloudflare token, zone, Zero Trust organization and permissions |
 | `apply.sh` / `validate.sh` / `destroy.sh` | Lab lifecycle |
 | `make_diagram.py` | Regenerates `architecture-{light,dark}.svg` |
@@ -417,6 +460,11 @@ Trust Free plan, up to 50 users.
 * **The connector survives a reboot.** After `reboot-instances`, Docker
   restarted the container on its own and the tunnel was healthy again
   within about a minute and a half.
+* **Going from one site to two on the running lab** took one apply of
+  about 5½ minutes (18 added, 3 changed, 8 replaced) after moving the
+  single resources onto `site1` with `terraform state mv`. The tunnel, the
+  connector and Cognito were untouched; only `site1`'s renamed pieces were
+  replaced.
 * **Timings** in us-east-1: the first apply took about 5 minutes of
   Terraform (the NAT gateway and the ALB, about 2 minutes each, in
   parallel). The tunnel was healthy about a minute after the connector

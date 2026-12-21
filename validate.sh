@@ -1,37 +1,41 @@
 #!/bin/bash
 # ==============================================================================
-# validate.sh — check the tunnel, the lockdown and both Cognito sign-ins
+# validate.sh — check both sites, the one tunnel, and the Cognito sign-ins
 #
-#    1  Site record        <fqdn> is a proxied CNAME to the tunnel
-#    2  Validation CNAME   DNS only, with the value ACM expects
-#    3  ACM status         the certificate is ISSUED
-#    4  Listener cert      the ALB's :443 uses that certificate
-#    5  Internal ALB       the ALB's scheme is internal (private
-#                          addresses only)
-#    6  No inbound         no security group in the VPC admits any
-#                          address range; only other security groups
-#    7  Tunnel             Cloudflare reports the tunnel healthy, with
-#                          live connections from the connector
-#    8  Access gate        without a session, <fqdn> redirects to the
-#                          Access login on the team domain
-#    9  Login page         Access sends the browser straight to the
-#                          Cognito hosted login
-#   10  allowed@<zone>     signs in and gets the backend page, which
-#                          names the user and shows the tunnel path
-#   11  denied@<zone>      signs in, and Access refuses (not in the
-#                          "allowed" group)
-#   12  Self sign-up       a throwaway account made through Cognito's
-#                          sign-up API and confirmed lands in
-#                          "allowed" (post-confirmation trigger) and
-#                          reaches the page; it is then deleted
-#   13  Key exchange       the edge negotiates X25519MLKEM768 (needs
-#                          OpenSSL 3.5+ here)
+# For each site (site1, site2):
 #
-# Checks 10-12 run the whole browser flow with curl: Access, the Cognito
-# login form, the callback to the team domain, and back.
+#   <site> record        <site>.<zone> is a proxied CNAME to THE tunnel
+#   <site> certificate   its DNS-only validation CNAME matches, ACM says
+#                        ISSUED, and its ALB's :443 uses it
+#   <site> ALB           its ALB is internal (private addresses only)
+#
+# Then, once for the lab:
+#
+#   No inbound           no security group in the VPC admits any address
+#                        range; only other security groups
+#   Tunnel               Cloudflare reports the one tunnel healthy, with
+#                        a route for every site
+#   Access gate          without a session, every site redirects to the
+#                        Access login on the team domain
+#   Login page           Access sends the browser on to the Cognito
+#                        hosted login
+#   allowed -> site1     signs in and gets site1's page, which names the
+#                        user and the site
+#   allowed -> site2     same browser: site2 opens WITHOUT a password
+#                        (single sign-on), and shows site2's page
+#   denied               signs in, and Access refuses (not in "allowed")
+#   Self sign-up         a throwaway account made through Cognito's
+#                        sign-up API and confirmed lands in "allowed"
+#                        (post-confirmation trigger) and reaches site1;
+#                        it is then deleted
+#   Key exchange         the edge negotiates X25519MLKEM768 (needs
+#                        OpenSSL 3.5+ here)
+#
+# The sign-in checks run the whole browser flow with curl: Access, the
+# Cognito login form, the callback to the team domain, and back.
 #
 # DNS checks ask one of the zone's Cloudflare name servers directly, and
-# requests to <fqdn> go to an edge address from it, so a local DNS cache
+# requests to the sites go to edge addresses from it, so a local DNS cache
 # from an earlier run cannot fail them.
 # ==============================================================================
 
@@ -45,8 +49,8 @@ export AWS_DEFAULT_REGION="us-east-1"
 export AWS_REGION="us-east-1"
 
 if [[ -z "${CLOUDFLARE_API_TOKEN:-}" ]]; then
-  echo "ERROR: CLOUDFLARE_API_TOKEN is not set; checks 1 and 7 read the"
-  echo "       record and the tunnel from the Cloudflare API."
+  echo "ERROR: CLOUDFLARE_API_TOKEN is not set; several checks read the"
+  echo "       records and the tunnel from the Cloudflare API."
   exit 1
 fi
 
@@ -61,26 +65,28 @@ outputs=$(terraform -chdir=01-lab output -json 2>/dev/null || echo '{}')
 out() {
   jq -r --arg k "$1" '.[$k].value // empty' <<<"${outputs}"
 }
+# site SITE FIELD — a value from the sites output.
+site() {
+  jq -r --arg s "$1" --arg f "$2" '.sites.value[$s][$f] // empty' \
+    <<<"${outputs}"
+}
 
-fqdn=$(out fqdn)
+mapfile -t sites < <(jq -r '.sites.value // {} | keys[]' <<<"${outputs}")
 zone_id=$(out zone_id)
 account_id=$(out account_id)
 team=$(out team_domain)
 tunnel_id=$(out tunnel_id)
-cert_arn=$(out certificate_arn)
-rr_name=$(out validation_record_name)
-rr_value=$(out validation_record_value)
-alb_arn=$(out alb_arn)
-listener_arn=$(out https_listener_arn)
 cognito=$(out cognito_domain)
 pool_id=$(out user_pool_id)
 client_id=$(out app_client_id)
 client_secret=$(out app_client_secret)
 
-if [[ -z "${cert_arn}" || -z "${alb_arn}" || -z "${tunnel_id}" ]]; then
+if [[ ${#sites[@]} -eq 0 || -z "${tunnel_id}" ]]; then
   echo "ERROR: The lab is not deployed. Run ./apply.sh first."
   exit 1
 fi
+first=${sites[0]}
+first_fqdn=$(site "${first}" fqdn)
 
 user_email() { jq -r --arg u "$1" '.lab_users.value[$u].email' <<<"${outputs}"; }
 user_pass() { jq -r --arg u "$1" '.lab_users.value[$u].password' <<<"${outputs}"; }
@@ -90,38 +96,47 @@ cf_api() {
     "https://api.cloudflare.com/client/v4/$1"
 }
 
-cert=$(aws acm describe-certificate --certificate-arn "${cert_arn}" \
-  --output json | jq '.Certificate')
-alb=$(aws elbv2 describe-load-balancers --load-balancer-arns "${alb_arn}" \
-  --output json | jq '.LoadBalancers[0]')
 ns=$(dig +short NS "${ZONE_NAME}" | sed 's/\.$//' | sort | head -n 1 || true)
-edge_ip=$(dig +short A "${fqdn}" @"${ns}" \
-  | grep -E '^[0-9.]+$' | head -n 1 || true)
+
+# One edge address per site, straight from the zone's name server, and
+# the matching curl --resolve options so every request below goes there.
+declare -A edge_ip
+resolve=()
+for s in "${sites[@]}"; do
+  f=$(site "${s}" fqdn)
+  edge_ip[${s}]=$(dig +short A "${f}" @"${ns}" \
+    | grep -E '^[0-9.]+$' | head -n 1 || true)
+  if [[ -n "${edge_ip[${s}]}" ]]; then
+    resolve+=(--resolve "${f}:443:${edge_ip[${s}]}")
+  fi
+done
 
 echo ""
 echo "============================================================"
 echo "Cloudflare Tunnel + Access + Cognito Lab - Validation Output"
 echo "============================================================"
 echo ""
-printf "NOTE: %-13s %s\n" "Site:" "https://${fqdn}/"
+for s in "${sites[@]}"; do
+  printf "NOTE: %-13s %s\n" "${s}:" "https://$(site "${s}" fqdn)/"
+done
+printf "NOTE: %-13s %s\n" "Tunnel:" "${tunnel_id} (one, shared)"
 printf "NOTE: %-13s %s\n" "Team domain:" "${team}"
 printf "NOTE: %-13s %s\n" "Login page:" "https://${cognito}/"
-printf "NOTE: %-13s %s\n" "Tunnel:" "${tunnel_id}"
-printf "NOTE: %-13s %s\n" "ALB:" "$(jq -r '.DNSName' <<<"${alb}")"
-printf "NOTE: %-13s %s\n" "Certificate:" "${cert_arn##*/}"
 echo ""
 
 failed=0
+n=0
 
 result() {
-  local num=$1 name=$2 detail=$3 ok=$4 status=PASS
+  local name=$1 detail=$2 ok=$3 status=PASS
+  n=$((n + 1))
   if [[ "${ok}" == "skip" ]]; then
     status=SKIP
   elif [[ "${ok}" != "yes" ]]; then
     status=FAIL
     failed=$((failed + 1))
   fi
-  printf "%-2s %-19s %-50s %s\n" "${num}" "${name}" "${detail:0:50}" "${status}"
+  printf "%-2s %-19s %-50s %s\n" "${n}" "${name}" "${detail:0:50}" "${status}"
 }
 
 lower() {
@@ -132,83 +147,81 @@ printf "%-2s %-19s %-50s %s\n" "#" "Check" "Result" "Status"
 printf "%-2s %-19s %-50s %s\n" "--" "------------------" \
   "-------------------------------------------------" "------"
 
-# ------------------------------------------------------------------------------
-# 1 Site record
-# ------------------------------------------------------------------------------
+# ==============================================================================
+# PER SITE
+# ==============================================================================
 
-ok=no
-record=$(cf_api "zones/${zone_id}/dns_records?type=CNAME&name=${fqdn}" \
-  | jq '.result[0] // {}')
-if [[ "$(jq -r '.content // empty' <<<"${record}")" != "${tunnel_id}.cfargotunnel.com" ]]; then
-  detail="no CNAME to the tunnel"
-elif [[ "$(jq -r '.proxied' <<<"${record}")" != "true" ]]; then
-  detail="not proxied: a tunnel needs the orange cloud"
-elif [[ -z "${edge_ip}" ]]; then
-  detail="no answer from ${ns}"
-else
-  detail="proxied CNAME -> ${tunnel_id:0:8}....cfargotunnel.com"
-  ok=yes
-fi
-result 1 "Site record" "${detail}" "${ok}"
+for s in "${sites[@]}"; do
+  fqdn=$(site "${s}" fqdn)
 
-# ------------------------------------------------------------------------------
-# 2 Validation CNAME
-# ------------------------------------------------------------------------------
+  # ----------------------------------------------------------------------------
+  # Record: a proxied CNAME to the one tunnel
+  # ----------------------------------------------------------------------------
 
-ok=no
-got=$(dig +short CNAME "${rr_name}" @"${ns}" | head -n 1 || true)
-if [[ -z "${got}" ]]; then
-  detail="not found"
-elif [[ "$(lower "${got}")" == "$(lower "${rr_value}")" ]]; then
-  detail="DNS only, matches what ACM expects"
-  ok=yes
-else
-  detail="wrong value ${got}"
-fi
-result 2 "Validation CNAME" "${detail}" "${ok}"
+  ok=no
+  record=$(cf_api "zones/${zone_id}/dns_records?type=CNAME&name=${fqdn}" \
+    | jq '.result[0] // {}')
+  if [[ "$(jq -r '.content // empty' <<<"${record}")" != "${tunnel_id}.cfargotunnel.com" ]]; then
+    detail="no CNAME to the tunnel"
+  elif [[ "$(jq -r '.proxied' <<<"${record}")" != "true" ]]; then
+    detail="not proxied: a tunnel needs the orange cloud"
+  elif [[ -z "${edge_ip[${s}]}" ]]; then
+    detail="no answer from ${ns}"
+  else
+    detail="proxied CNAME -> ${tunnel_id:0:8}....cfargotunnel.com"
+    ok=yes
+  fi
+  result "${s} record" "${detail}" "${ok}"
 
-# ------------------------------------------------------------------------------
-# 3 ACM status
-# ------------------------------------------------------------------------------
+  # ----------------------------------------------------------------------------
+  # Certificate: validation CNAME, ISSUED, on the listener
+  # ----------------------------------------------------------------------------
 
-status=$(jq -r '.Status' <<<"${cert}")
-ok=no
-[[ "${status}" == "ISSUED" ]] && ok=yes
-result 3 "ACM status" "${status}" "${ok}"
+  ok=no
+  cert_arn=$(site "${s}" certificate_arn)
+  got=$(dig +short CNAME "$(site "${s}" validation_record_name)" @"${ns}" \
+    | head -n 1 || true)
+  status=$(aws acm describe-certificate --certificate-arn "${cert_arn}" \
+    --query Certificate.Status --output text)
+  in_use=$(aws elbv2 describe-listener-certificates \
+    --listener-arn "$(site "${s}" https_listener_arn)" \
+    --query "Certificates[?IsDefault].CertificateArn | [0]" --output text)
+  if [[ "$(lower "${got}")" != "$(lower "$(site "${s}" validation_record_value)")" ]]; then
+    detail="validation CNAME missing or wrong"
+  elif [[ "${status}" != "ISSUED" ]]; then
+    detail="ACM status ${status}"
+  elif [[ "${in_use}" != "${cert_arn}" ]]; then
+    detail="listener uses another certificate"
+  else
+    id=${cert_arn##*/}
+    detail="ISSUED ${id%%-*}..., on the ALB, CNAME in place"
+    ok=yes
+  fi
+  result "${s} certificate" "${detail}" "${ok}"
 
-# ------------------------------------------------------------------------------
-# 4 Listener certificate
-# ------------------------------------------------------------------------------
+  # ----------------------------------------------------------------------------
+  # ALB: internal
+  # ----------------------------------------------------------------------------
 
-ok=no
-in_use=$(aws elbv2 describe-listener-certificates \
-  --listener-arn "${listener_arn}" \
-  --query "Certificates[?IsDefault].CertificateArn | [0]" --output text)
-if [[ "${in_use}" == "${cert_arn}" ]]; then
-  id=${cert_arn##*/}
-  detail="ACM certificate ${id%%-*}..."
-  ok=yes
-else
-  detail="another certificate: ${in_use##*/}"
-fi
-result 4 "Listener cert" "${detail}" "${ok}"
+  ok=no
+  scheme=$(aws elbv2 describe-load-balancers \
+    --load-balancer-arns "$(site "${s}" alb_arn)" \
+    --query 'LoadBalancers[0].Scheme' --output text)
+  if [[ "${scheme}" == "internal" ]]; then
+    detail="internal: private addresses only"
+    ok=yes
+  else
+    detail="${scheme}"
+  fi
+  result "${s} ALB" "${detail}" "${ok}"
+done
 
-# ------------------------------------------------------------------------------
-# 5 Internal ALB
-# ------------------------------------------------------------------------------
-
-ok=no
-scheme=$(jq -r '.Scheme' <<<"${alb}")
-if [[ "${scheme}" == "internal" ]]; then
-  detail="internal: private addresses only"
-  ok=yes
-else
-  detail="${scheme}"
-fi
-result 5 "Internal ALB" "${detail}" "${ok}"
+# ==============================================================================
+# THE LAB
+# ==============================================================================
 
 # ------------------------------------------------------------------------------
-# 6 No inbound from any address
+# No inbound from any address
 # ------------------------------------------------------------------------------
 # Every ingress rule in the VPC must name a security group, not an
 # address range. Nothing can then connect in from the internet, whatever
@@ -216,7 +229,9 @@ result 5 "Internal ALB" "${detail}" "${ok}"
 # ------------------------------------------------------------------------------
 
 ok=no
-vpc_id=$(jq -r '.VpcId' <<<"${alb}")
+vpc_id=$(aws elbv2 describe-load-balancers \
+  --load-balancer-arns "$(site "${first}" alb_arn)" \
+  --query 'LoadBalancers[0].VpcId' --output text)
 open_rules=$(aws ec2 describe-security-groups \
   --filters "Name=vpc-id,Values=${vpc_id}" --output json \
   | jq '[.SecurityGroups[].IpPermissions[]
@@ -228,10 +243,10 @@ if [[ "${open_rules}" == "0" ]]; then
 else
   detail="${open_rules} rule(s) admit an address range"
 fi
-result 6 "No inbound" "${detail}" "${ok}"
+result "No inbound" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 7 Tunnel
+# Tunnel: healthy, one route per site
 # ------------------------------------------------------------------------------
 
 ok=no
@@ -239,86 +254,103 @@ tunnel=$(cf_api "accounts/${account_id}/cfd_tunnel/${tunnel_id}" \
   | jq '.result // {}')
 t_status=$(jq -r '.status // "unknown"' <<<"${tunnel}")
 t_conns=$(jq '[.connections[]?] | length' <<<"${tunnel}")
-t_colos=$(jq -r '[.connections[]?.colo_name] | unique | join(",")' \
-  <<<"${tunnel}")
-if [[ "${t_status}" == "healthy" && "${t_conns}" -gt 0 ]]; then
-  detail="healthy, ${t_conns} connections (${t_colos})"
-  ok=yes
-else
+routes=$(cf_api "accounts/${account_id}/cfd_tunnel/${tunnel_id}/configurations" \
+  | jq -r '[.result.config.ingress[]?.hostname // empty] | sort | join(",")')
+want=$(for s in "${sites[@]}"; do site "${s}" fqdn; done | sort | paste -sd,)
+if [[ "${t_status}" != "healthy" || "${t_conns}" -eq 0 ]]; then
   detail="${t_status}, ${t_conns} connections"
-fi
-result 7 "Tunnel" "${detail}" "${ok}"
-
-# ------------------------------------------------------------------------------
-# 8 Access gate
-# ------------------------------------------------------------------------------
-
-ok=no
-read -r code location < <(curl -sS -o /dev/null --max-time 15 \
-  --resolve "${fqdn}:443:${edge_ip}" -w '%{http_code} %{redirect_url}\n' \
-  "https://${fqdn}/" 2>/dev/null || echo "000 -")
-if [[ "${code}" == "302" \
-      && "${location}" == "https://${team}/cdn-cgi/access/login/"* ]]; then
-  detail="302 to ${team%%.*}.../cdn-cgi/access/login"
-  ok=yes
+elif [[ "${routes}" != "${want}" ]]; then
+  detail="routes: ${routes:-none}"
 else
-  detail="${code} -> ${location:0:40}"
+  detail="healthy, ${t_conns} conns, ${#sites[@]} routes (${sites[*]})"
+  ok=yes
 fi
-result 8 "Access gate" "${detail}" "${ok}"
+result "Tunnel" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# sign_in EMAIL PASSWORD — the browser flow, with curl
+# Access gate, on every site
 # ------------------------------------------------------------------------------
-# Prints "<http code> <final URL>" and leaves the final body in
-# ${work}/body. One cookie jar per user, like a fresh browser.
+
+ok=yes
+gated=()
+for s in "${sites[@]}"; do
+  f=$(site "${s}" fqdn)
+  read -r code location < <(curl -sS -o /dev/null --max-time 15 \
+    "${resolve[@]}" -w '%{http_code} %{redirect_url}\n' "https://${f}/" \
+    2>/dev/null || echo "000 -")
+  if [[ "${code}" == "302" \
+        && "${location}" == "https://${team}/cdn-cgi/access/login/${f}"* ]]; then
+    gated+=("${s}")
+  else
+    ok=no
+    detail="${s}: ${code} -> ${location:0:30}"
+  fi
+done
+if [[ "${ok}" == yes ]]; then
+  detail="${gated[*]} -> 302 to ${team%%.*}..."
+fi
+result "Access gate" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# The browser flow, with curl
+# ------------------------------------------------------------------------------
+# to_login JAR FQDN — GET https://FQDN/ and follow to the Access sign-in
+# page on the team domain. That page sends the browser on to Cognito with
+# JavaScript (auto_redirect_to_identity), so take the same link from it,
+# an /oauth2/authorize URL with Access's state and PKCE challenge, and
+# follow it. Prints the URL the flow stopped at: Cognito's /login form,
+# or, if Cognito still has a session in JAR, wherever Access sent it next.
+# The last page is left in ${work}/body.
 #
-#   1  GET https://<fqdn>/ and follow to the Access sign-in page on the
-#      team domain.
-#   2  That page sends the browser on to Cognito with JavaScript
-#      (auto_redirect_to_identity): take the same link from it, an
-#      /oauth2/authorize URL with Access's state and PKCE challenge, and
-#      follow it to Cognito's /login form. Cognito sets its CSRF cookie.
-#   3  POST the form with the CSRF token from the page, the email and the
-#      password, and follow: the Access callback on the team domain
-#      checks the policy, then either sets the session on <fqdn> and
-#      returns to / (allowed) or shows a refusal (denied).
+# sign_in EMAIL PASSWORD FQDN — to_login, then POST the Cognito form
+# (with the CSRF token from the page) and follow: the Access callback on
+# the team domain checks the policy, then either sets the session on FQDN
+# and returns to / (allowed) or shows a refusal (denied). Prints "<http
+# code> <final URL>". One cookie jar per user, like a fresh browser each.
 # ------------------------------------------------------------------------------
 
 work=$(mktemp -d)
-trap 'rm -rf "${work}"' EXIT
+probe=""
+cleanup() {
+  if [[ -n "${probe}" ]]; then
+    aws cognito-idp admin-delete-user --user-pool-id "${pool_id}" \
+      --username "${probe}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${work}"
+}
+trap cleanup EXIT
 
-# to_login JAR — steps 1 and 2; prints Cognito's /login URL, or where the
-# flow stopped instead.
 to_login() {
-  local jar=$1 page_url idp_url
+  local jar=$1 fqdn=$2 page_url idp_url
   page_url=$(curl -sS -L --max-time 30 -c "${jar}" -b "${jar}" \
-    --resolve "${fqdn}:443:${edge_ip}" -o "${work}/access.html" \
+    "${resolve[@]}" -o "${work}/access.html" \
     -w '%{url_effective}' "https://${fqdn}/" 2>/dev/null || true)
   idp_url=$(grep -o "href=\"https://${cognito}/oauth2/authorize[^\"]*\"" \
     "${work}/access.html" 2>/dev/null | head -n 1 \
     | sed 's/^href="//; s/"$//; s/&amp;/\&/g' || true)
   if [[ -z "${idp_url}" ]]; then
+    cp "${work}/access.html" "${work}/body" 2>/dev/null || true
     echo "${page_url:-nothing}"
     return
   fi
-  curl -sS -L --max-time 30 -c "${jar}" -b "${jar}" \
+  curl -sS -L --max-time 30 -c "${jar}" -b "${jar}" "${resolve[@]}" \
     -o "${work}/login.html" -w '%{url_effective}' "${idp_url}" \
     2>/dev/null || true
+  cp "${work}/login.html" "${work}/body" 2>/dev/null || true
 }
 
 sign_in() {
-  local email=$1 password=$2 jar="${work}/jar-${1%%@*}" login_url csrf
+  local email=$1 password=$2 fqdn=$3 jar="${work}/jar-${1%%@*}" login_url csrf
   rm -f "${jar}" "${work}/body"
-  login_url=$(to_login "${jar}")
+  login_url=$(to_login "${jar}" "${fqdn}")
   if [[ "${login_url}" != "https://${cognito}/login"* ]]; then
     echo "000 ${login_url}"
     return
   fi
   csrf=$(sed -n 's/.*name="_csrf" value="\([^"]*\)".*/\1/p' \
     "${work}/login.html" | head -n 1)
-  curl -sS -L --max-time 30 -c "${jar}" -b "${jar}" \
-    --resolve "${fqdn}:443:${edge_ip}" -o "${work}/body" \
-    -w '%{http_code} %{url_effective}\n' \
+  curl -sS -L --max-time 30 -c "${jar}" -b "${jar}" "${resolve[@]}" \
+    -o "${work}/body" -w '%{http_code} %{url_effective}\n' \
     --data-urlencode "_csrf=${csrf}" \
     --data-urlencode "username=${email}" \
     --data-urlencode "password=${password}" \
@@ -326,28 +358,32 @@ sign_in() {
     "${login_url}" 2>/dev/null || echo "000 -"
 }
 
-# A cell's text, with any HTML comments around it removed.
+# A cell of the last page, with HTML comments (email_off) removed.
 cell() {
-  sed -e 's/<!--[^>]*-->//g' "${work}/body" \
+  sed -e 's/<!--[^>]*-->//g' "${work}/body" 2>/dev/null \
     | sed -n "s/.*<td id=\"$1\">\([^<]*\)<.*/\1/p" | head -n 1
 }
 
+is_site_page() {
+  grep -q "<title>alb-cft $1</title>" "${work}/body" 2>/dev/null
+}
+
 # ------------------------------------------------------------------------------
-# 9 Login page
+# Login page
 # ------------------------------------------------------------------------------
 
 ok=no
-login_url=$(to_login "${work}/jar-probe")
+login_url=$(to_login "${work}/jar-probe" "${first_fqdn}")
 if [[ "${login_url}" == "https://${cognito}/login"* ]]; then
   detail="Cognito hosted login (${cognito%%.*})"
   ok=yes
 else
   detail="ended at ${login_url:0:40}"
 fi
-result 9 "Login page" "${detail}" "${ok}"
+result "Login page" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 10 allowed@<zone>
+# allowed -> the first site
 # ------------------------------------------------------------------------------
 # The page's cells are filled in by NGINX from headers: the user from
 # Cf-Access-Authenticated-User-Email (added by Access), the protocol from
@@ -356,14 +392,14 @@ result 9 "Login page" "${detail}" "${ok}"
 
 ok=no
 allowed=$(user_email allowed)
-read -r code final < <(sign_in "${allowed}" "$(user_pass allowed)")
-if [[ "${code}" == "200" ]] \
-   && grep -q "<title>alb-cft backend</title>" "${work}/body"; then
+read -r code final < <(sign_in "${allowed}" "$(user_pass allowed)" \
+  "${first_fqdn}")
+if [[ "${code}" == "200" ]] && is_site_page "${first}"; then
   user=$(cell user)
   hop=$(cell backend_tls)
   if [[ "${user}" == "${allowed}" && "$(cell proto)" == "https" \
         && "${hop}" == TLSv1.[23] ]]; then
-    detail="backend page as ${allowed%%@*}, ALB->backend ${hop}"
+    detail="${first} page as ${allowed%%@*}, ALB->backend ${hop}"
     ok=yes
   else
     detail="page, but user '${user}', hop '${hop}'"
@@ -371,22 +407,48 @@ if [[ "${code}" == "200" ]] \
 else
   detail="${code} at ${final:0:40}"
 fi
-result 10 "${allowed%%@*} user" "${detail}" "${ok}"
+result "allowed -> ${first}" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 11 denied@<zone>
+# allowed -> every other site, same browser, no password
+# ------------------------------------------------------------------------------
+# Same cookie jar as the sign-in above. Each site is its own Access app,
+# so Access still sends the browser through Cognito, but Cognito has a
+# session from the first sign-in and returns at once: no login form. The
+# check fails if the flow stops at Cognito's /login.
+# ------------------------------------------------------------------------------
+
+for s in "${sites[@]:1}"; do
+  ok=no
+  f=$(site "${s}" fqdn)
+  rm -f "${work}/body"
+  stop=$(to_login "${work}/jar-${allowed%%@*}" "${f}")
+  if [[ "${stop}" == "https://${cognito}/login"* ]]; then
+    detail="asked for the password again"
+  elif is_site_page "${s}" && [[ "$(cell user)" == "${allowed}" ]]; then
+    detail="${s} page, no password (single sign-on)"
+    ok=yes
+  else
+    detail="ended at ${stop:0:40}"
+  fi
+  result "allowed -> ${s}" "${detail}" "${ok}"
+done
+
+# ------------------------------------------------------------------------------
+# denied
 # ------------------------------------------------------------------------------
 # Cognito accepts the password; Access then refuses, because the ID token
 # lists no "allowed" group. Access answers on its own sign-in page with
 # "That account does not have access." (HTTP 200, not 403). Any outcome
-# that shows the backend page fails.
+# that shows a site page fails.
 # ------------------------------------------------------------------------------
 
 ok=no
 denied=$(user_email denied)
-read -r code final < <(sign_in "${denied}" "$(user_pass denied)")
-if grep -q "<title>alb-cft backend</title>" "${work}/body" 2>/dev/null; then
-  detail="reached the backend page"
+read -r code final < <(sign_in "${denied}" "$(user_pass denied)" \
+  "${first_fqdn}")
+if grep -q "<title>alb-cft " "${work}/body" 2>/dev/null; then
+  detail="reached a site page"
 elif [[ "${final}" == "https://${team}/"* ]] \
      && grep -q "That account does not have access" "${work}/body"; then
   detail="signed in, Access: no access (not in group)"
@@ -396,17 +458,17 @@ elif [[ "${final}" == "https://${cognito}/"* ]]; then
 else
   detail="${code} at ${final:0:40}"
 fi
-result 11 "${denied%%@*} user" "${detail}" "${ok}"
+result "denied" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 12 Self sign-up
+# Self sign-up
 # ------------------------------------------------------------------------------
 # What the hosted page's "Sign up" link does, through the API: SignUp
 # creates an unconfirmed account and Cognito mails it a code. Instead of
 # reading the mail, AdminConfirmSignUp confirms it, which runs the same
 # post-confirmation trigger as entering the code. The account must then
 # be in "allowed" and get through Access. It is deleted afterwards, even
-# if a step fails.
+# if a step fails (the EXIT trap).
 #
 # The code email goes to an address that receives no mail, and counts
 # toward Cognito's 50 emails a day.
@@ -418,12 +480,6 @@ result 11 "${denied%%@*} user" "${detail}" "${ok}"
 ok=no
 probe="signup-test-$(openssl rand -hex 3)@${ZONE_NAME}"
 probe_pass="Lab$(openssl rand -hex 6)Q9"
-cleanup_probe() {
-  aws cognito-idp admin-delete-user --user-pool-id "${pool_id}" \
-    --username "${probe}" >/dev/null 2>&1 || true
-}
-trap 'cleanup_probe; rm -rf "${work}"' EXIT
-
 hash=$(printf '%s' "${probe}${client_id}" \
   | openssl dgst -sha256 -hmac "${client_secret}" -binary | base64)
 if ! aws cognito-idp sign-up --client-id "${client_id}" \
@@ -439,19 +495,21 @@ elif ! aws cognito-idp admin-list-groups-for-user \
      --query 'Groups[].GroupName' --output text | grep -qw allowed; then
   detail="confirmed, but not added to allowed"
 else
-  read -r code final < <(sign_in "${probe}" "${probe_pass}")
+  read -r code final < <(sign_in "${probe}" "${probe_pass}" "${first_fqdn}")
   if [[ "${code}" == "200" && "$(cell user)" == "${probe}" ]]; then
-    detail="new account in allowed, reached the page"
+    detail="new account in allowed, reached ${first}"
     ok=yes
   else
     detail="in allowed, but ${code} at ${final:0:30}"
   fi
 fi
-cleanup_probe
-result 12 "Self sign-up" "${detail}" "${ok}"
+aws cognito-idp admin-delete-user --user-pool-id "${pool_id}" \
+  --username "${probe}" >/dev/null 2>&1 || true
+probe=""
+result "Self sign-up" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
-# 13 Post-quantum key exchange, browser to edge
+# Post-quantum key exchange, browser to edge
 # ------------------------------------------------------------------------------
 
 ok=no
@@ -459,8 +517,9 @@ if ! openssl list -kem-algorithms 2>/dev/null | grep -qi mlkem768; then
   detail="local OpenSSL has no ML-KEM (needs 3.5+)"
   ok=skip
 else
-  hs=$(timeout 15 openssl s_client -connect "${edge_ip}:443" \
-    -servername "${fqdn}" -groups X25519MLKEM768 </dev/null 2>&1 || true)
+  hs=$(timeout 15 openssl s_client -connect "${edge_ip[${first}]}:443" \
+    -servername "${first_fqdn}" -groups X25519MLKEM768 </dev/null 2>&1 \
+    || true)
   group=$(sed -n 's/.*Negotiated TLS1.3 group: *//p' <<<"${hs}" | head -n 1)
   if [[ "${group}" == "X25519MLKEM768" ]]; then
     detail="X25519MLKEM768 at the edge"
@@ -469,11 +528,11 @@ else
     detail="ML-KEM refused${group:+ (${group})}"
   fi
 fi
-result 13 "Key exchange" "${detail}" "${ok}"
+result "Key exchange" "${detail}" "${ok}"
 
 echo ""
-echo "NOTE: Create your own account at https://${fqdn}/ (Sign up on the"
-echo "NOTE: Cognito page; the code comes from no-reply@verificationemail.com),"
+echo "NOTE: Create your own account on any site (Sign up on the Cognito"
+echo "NOTE: page; the code comes from no-reply@verificationemail.com),"
 echo "NOTE: or sign in with:"
 printf "NOTE:   %-34s %s\n" "${allowed}" "$(user_pass allowed)  (allowed)"
 printf "NOTE:   %-34s %s\n" "${denied}" "$(user_pass denied)  (denied)"
@@ -483,5 +542,5 @@ if [[ ${failed} -gt 0 ]]; then
   echo "ERROR: ${failed} check(s) failed."
   exit 1
 fi
-echo "NOTE: All checks passed. https://${fqdn}/ is reachable only through"
-echo "NOTE: Cloudflare Access (Cognito sign-in) and the tunnel."
+echo "NOTE: All checks passed. ${#sites[@]} sites share one tunnel, and each is"
+echo "NOTE: reachable only through Cloudflare Access (Cognito sign-in)."

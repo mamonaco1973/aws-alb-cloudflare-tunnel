@@ -3,11 +3,25 @@
 # ==============================================================================
 #
 # validate.sh checks the lab with these and signs in as both users;
-# apply.sh waits on the target group.
+# apply.sh waits on the target groups.
 # ==============================================================================
 
-output "fqdn" {
-  value = local.fqdn
+# One entry per site, with everything validate.sh checks for it.
+output "sites" {
+  value = {
+    for site, v in local.sites : site => {
+      fqdn                    = v.fqdn
+      access_app_aud          = cloudflare_zero_trust_access_application.lab[site].aud
+      certificate_arn         = aws_acm_certificate.lab[site].arn
+      validation_record_name  = local.dvo[site].resource_record_name
+      validation_record_value = local.dvo[site].resource_record_value
+      alb_dns_name            = aws_lb.alb[site].dns_name
+      alb_arn                 = aws_lb.alb[site].arn
+      https_listener_arn      = aws_lb_listener.https[site].arn
+      target_group_arn        = aws_lb_target_group.web[site].arn
+      backend_instance_id     = aws_instance.backend[site].id
+    }
+  }
 }
 
 output "zone_id" {
@@ -24,42 +38,6 @@ output "team_domain" {
 
 output "tunnel_id" {
   value = cloudflare_zero_trust_tunnel_cloudflared.lab.id
-}
-
-output "access_app_aud" {
-  value = cloudflare_zero_trust_access_application.lab.aud
-}
-
-output "certificate_arn" {
-  value = aws_acm_certificate.lab.arn
-}
-
-output "validation_record_name" {
-  value = local.dvo.resource_record_name
-}
-
-output "validation_record_value" {
-  value = local.dvo.resource_record_value
-}
-
-output "alb_dns_name" {
-  value = aws_lb.alb.dns_name
-}
-
-output "alb_arn" {
-  value = aws_lb.alb.arn
-}
-
-output "https_listener_arn" {
-  value = aws_lb_listener.https.arn
-}
-
-output "target_group_arn" {
-  value = aws_lb_target_group.web.arn
-}
-
-output "backend_instance_id" {
-  value = aws_instance.backend.id
 }
 
 output "connector_instance_id" {
