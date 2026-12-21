@@ -24,6 +24,12 @@ output "sites" {
   }
 }
 
+# The address Cloudflare sees for anything in the VPC (the from_vpc
+# policy admits it).
+output "nat_public_ip" {
+  value = aws_eip.nat.public_ip
+}
+
 output "zone_id" {
   value = data.cloudflare_zone.zone.zone_id
 }

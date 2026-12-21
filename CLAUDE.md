@@ -1,6 +1,6 @@
 # aws-alb-cloudflare-tunnel
 
-Zero Trust lab: two sites (site1/site2.<zone>, `var.sites`) in private AWS subnets published through ONE **Cloudflare Tunnel**, behind **Cloudflare Access** with an **Amazon Cognito** user pool as a generic OIDC identity provider. No inbound rule from any address range anywhere in the VPC. One Terraform apply (66 resources). Public `/healthz` exception added 2026-12-21 (Access Bypass app per site + tunnel route `^/healthz$` without the token check + NGINX JSON). Converted from one site (tunnel.<zone>) to two on 2026-12-21 at the user's request (option A: both sites use the allowed group). Self sign-up on the Cognito hosted UI (added 2026-12-21 at the user's request): a post-confirmation Lambda adds new accounts to `allowed`. Built 2026-12-21, seeded from aws-alb-cloudflare (same backend, cert pattern, PQ policy); that lab's DNS-only/proxied versions stay in their own repo.
+Zero Trust lab: two sites (site1/site2.<zone>, `var.sites`) in private AWS subnets published through ONE **Cloudflare Tunnel**, behind **Cloudflare Access** with an **Amazon Cognito** user pool as a generic OIDC identity provider. No inbound rule from any address range anywhere in the VPC. One Terraform apply (67 resources). NAT-IP exception added 2026-12-21: policy from_vpc decision non_identity (Service Auth) include ip <NAT EIP>/32, precedence 1 on each site app. Public `/healthz` exception added 2026-12-21 (Access Bypass app per site + tunnel route `^/healthz$` without the token check + NGINX JSON). Converted from one site (tunnel.<zone>) to two on 2026-12-21 at the user's request (option A: both sites use the allowed group). Self sign-up on the Cognito hosted UI (added 2026-12-21 at the user's request): a post-confirmation Lambda adds new accounts to `allowed`. Built 2026-12-21, seeded from aws-alb-cloudflare (same backend, cert pattern, PQ policy); that lab's DNS-only/proxied versions stay in their own repo.
 
 ## Architecture
 
@@ -26,6 +26,7 @@ Zero Trust lab: two sites (site1/site2.<zone>, `var.sites`) in private AWS subne
            group allowed, users allowed@<zone> (in group) + denied@<zone>, random passwords, SUPPRESS
   Access: identity_provider type oidc (Cognito URLs, claims [cognito:groups], pkce), policy include oidc claim cognito:groups=allowed,
           application[site] self_hosted domain=fqdn (shared policy),
+          policy "from_vpc" decision non_identity include ip NAT EIP/32 (precedence 1, before allowed_group);
           policy "public" decision bypass include everyone; application healthz[site] domain="<fqdn>/healthz" (most specific wins), allowed_idps=[cognito], auto_redirect, session 1h
   signup.tf: Lambda python3.14 alb-cft-post-confirmation (PostConfirmation_ConfirmSignUp only → AdminAddUserToGroup allowed),
              role scoped to userpool/* in the account (pool ARN would be a cycle), aws_lambda_permission source_arn = pool
@@ -39,7 +40,7 @@ aws-alb-cloudflare-tunnel/
 ├── 01-lab/            # main, cert, network, backend, alb, tunnel, connector, cognito, signup, access, outputs; code/post_confirmation.py
 │   └── scripts/       # backend.sh.tpl (title "alb-cft <site>", accent colour; page: site, user, CF-Ray, proto, backend TLS), connector.sh.tpl
 ├── apply.sh           # check_env → apply → each site's TG healthy → tunnel healthy (poll API ≤10 min) → validate.sh
-├── validate.sh        # 17 checks with 2 sites (4 per site + 9 shared); numbering is dynamic incl. curl sign-in as both users; prints passwords
+├── validate.sh        # 18 checks with 2 sites (4 per site + 10 shared); numbering is dynamic incl. curl sign-in as both users; prints passwords
 ├── destroy.sh         # terraform destroy (token needed)
 ├── check_env.sh       # tools, AWS, token, zone, Zero Trust org (auth_domain), read perms for tunnels/apps/IdPs, delegation
 └── make_diagram.py    # architecture-{light,dark}.svg
@@ -61,6 +62,8 @@ Shared: No inbound (no SG IpRanges/Ipv6Ranges), Tunnel (status healthy + `/cfd_t
 - Team domain was auto-generated: bold-violet-215c.cloudflareaccess.com. It is read from the org data source, never hard-coded.
 - Destroy order is implied: connector → SSM parameter → token data → tunnel. destroy.sh not yet run (auto-mode blocks `terraform destroy` unless the user asks).
 - Connector converted to Docker Compose 2026-12-21 at the user's request (they expect to run cloudflared in containers); 13/13 after, and survived a reboot (container back, tunnel healthy).
+- Service Auth (non_identity) on an IP-only rule DOES issue the app JWT (verified: curl from a backend via NAT → 200 through cloudflared's access check); Bypass would 403 on the main routes. validate "From the VPC" runs curl over SSM (aws ssm wait command-executed) on the first site's backend. 18/18.
+- Run terraform plan only after `source lab.env` (and with -input=false): without TF_VAR_zone_name it waits at a prompt.
 - Bypass gives no Cf-Access-Jwt-Assertion, so a bypassed path needs its own tunnel route without `access`; Access path apps match prefixes, the tunnel `path` regex is exact, so /healthz/x → 403 (cloudflared token check). 17/17, plan clean.
 - One→two sites on the live lab: backed up state, `terraform state mv` of the single resources to `["site1"]` (no moved blocks committed), one apply 18 add / 3 change / 8 destroy, 15/15, rerun clean. Old tunnel.<zone> records gone.
 - Verified 2026-12-21: 13/13 after self sign-up (in-place pool update + 5 resources), rerun plan clean. The sign-up check mails a code to signup-test-*@<zone> (no MX), counting toward Cognito's 50/day.

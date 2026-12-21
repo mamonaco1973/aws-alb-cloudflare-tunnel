@@ -61,6 +61,46 @@ resource "cloudflare_zero_trust_access_policy" "allowed_group" {
 }
 
 # ==============================================================================
+# THE SECOND EXCEPTION: REQUESTS FROM THE VPC ITSELF
+# ==============================================================================
+#
+# Anything inside the VPC that calls https://<site>.<zone>/ (a script on a
+# backend, a monitor, another service) leaves through the NAT gateway, so
+# Cloudflare sees the NAT gateway's public IP as the client address. This
+# policy lets those requests in with no sign-in.
+#
+# Its decision is Service Auth ("non_identity"), not Bypass, on purpose:
+#
+#   bypass        Access steps aside and issues no token. The tunnel's
+#                 main routes require an Access token (tunnel.tf), so
+#                 cloudflared would refuse these requests.
+#   non_identity  Access admits the request on a non-identity rule (here,
+#                 the source IP), never shows a login page, and still
+#                 issues the app's token, so cloudflared's check passes.
+#
+# The NAT gateway's address is an Elastic IP: it stays the same for the
+# life of the lab. The policy is listed first on each site's app; anyone
+# else falls through to the Cognito group policy.
+#
+# An IP rule trusts everything that leaves through that address, so keep
+# it to egress you control. Here that is only this VPC's instances.
+# ==============================================================================
+
+resource "cloudflare_zero_trust_access_policy" "from_vpc" {
+  account_id = local.account_id
+  name       = "alb-cft: from the VPC (NAT gateway IP)"
+  decision   = "non_identity"
+
+  include = [
+    {
+      ip = {
+        ip = "${aws_eip.nat.public_ip}/32"
+      }
+    },
+  ]
+}
+
+# ==============================================================================
 # THE APPLICATIONS, ONE PER SITE
 # ==============================================================================
 #
@@ -97,10 +137,15 @@ resource "cloudflare_zero_trust_access_application" "lab" {
   session_duration          = "1h"
   app_launcher_visible      = false
 
+  # Evaluated in order: requests from the VPC first, then people.
   policies = [
     {
-      id         = cloudflare_zero_trust_access_policy.allowed_group.id
+      id         = cloudflare_zero_trust_access_policy.from_vpc.id
       precedence = 1
+    },
+    {
+      id         = cloudflare_zero_trust_access_policy.allowed_group.id
+      precedence = 2
     },
   ]
 }

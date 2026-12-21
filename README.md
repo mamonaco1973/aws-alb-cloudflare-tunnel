@@ -9,7 +9,9 @@ an **Amazon Cognito** user pool, plugged into Access as an OpenID Connect
 identity provider, and only members of one Cognito group get through.
 **You can create your own account** on the Cognito sign-in page: confirm
 your email and a Cognito trigger adds you to that group. One path is the
-exception: **`/healthz` is public** on both sites, for monitors.
+exception: **`/healthz` is public** on both sites, for monitors. And
+anything **inside the VPC** gets in without a login, recognised by the NAT
+gateway's public IP.
 
 One `./apply.sh` builds all of it, with no console steps:
 
@@ -137,6 +139,53 @@ under `/healthz/`, but the tunnel's route matches exactly `/healthz`, so
 **403**. A bypassed path is open to the whole internet, so keep it to
 things that are safe for anyone to see: here, "ok" plus the site and
 instance names.
+
+### The second exception: requests from the VPC
+
+Something inside the VPC (a script on a backend, a monitor, another
+service) that calls `https://site1.<zone>/` leaves through the NAT
+gateway, so Cloudflare sees the **NAT gateway's public IP** as the client.
+A third Access policy admits that address with no sign-in:
+
+```hcl
+resource "cloudflare_zero_trust_access_policy" "from_vpc" {
+  decision = "non_identity"                 # "Service Auth" in the dashboard
+  include  = [{ ip = { ip = "${aws_eip.nat.public_ip}/32" } }]
+}
+```
+
+It's listed **first** on each site's Access application; anyone else falls
+through to the Cognito group policy.
+
+```
+# on a backend, over SSM
+$ curl -s https://checkip.amazonaws.com
+100.51.190.179                            # the NAT gateway's Elastic IP
+$ curl -s -o /dev/null -w '%{http_code}\n' https://site1.<zone>/
+200                                       # no login
+
+# from anywhere else
+$ curl -s -o /dev/null -w '%{http_code}\n' https://site1.<zone>/
+302                                       # to the Access login
+```
+
+**Why Service Auth and not Bypass.** Both skip the login page, but they
+differ in one way that matters here:
+
+| Decision | Login page | Access token (`Cf-Access-Jwt-Assertion`) | Through the tunnel's main route |
+|---|---|---|---|
+| Bypass | no | **none** | refused (403): `cloudflared` requires a token |
+| Service Auth (`non_identity`) | no | **issued** | accepted |
+
+`/healthz` can use Bypass because it has its own tunnel route without the
+token check. Whole sites can't, unless the tunnel stopped checking tokens
+for everyone, so the VPC exception uses Service Auth and the origin check
+stays on. The page's "Signed in as" is empty for these requests: they were
+admitted by address, not by a person.
+
+An IP rule trusts everything that leaves through that address. Here that
+is only this VPC's own instances, and the address is an Elastic IP that
+stays the same for the life of the lab.
 
 ### Why nothing is open
 
@@ -340,7 +389,7 @@ export CLOUDFLARE_API_TOKEN=...
 `apply.sh`:
 1. `check_env.sh`: tools, AWS credentials, the token, the zone and its
    delegation, the Zero Trust team domain and the account permissions.
-2. `terraform apply` in `01-lab/` (66 resources).
+2. `terraform apply` in `01-lab/` (67 resources).
 3. Waits for each site's ALB health check to report its backend healthy.
 4. Waits for Cloudflare to report the tunnel **healthy**, meaning the
    connector has booted, read its token and dialed out.
@@ -376,12 +425,13 @@ NOTE: Login page:   https://alb-cft-133671.auth.us-east-1.amazoncognito.com/
 9  No inbound          no ingress from any address range                  PASS
 10 Tunnel              healthy, 4 conns, routes for site1 site2           PASS
 11 Access gate         site1 site2 -> 302 to bold-violet-215c...          PASS
-12 Login page          Cognito hosted login (alb-cft-133671)              PASS
-13 allowed -> site1    site1 page as allowed, ALB->backend TLSv1.3        PASS
-14 allowed -> site2    site2 page, no password (single sign-on)           PASS
-15 denied              signed in, Access: no access (not in group)        PASS
-16 Self sign-up        new account in allowed, reached site1              PASS
-17 Key exchange        X25519MLKEM768 at the edge                         PASS
+12 From the VPC        from 100.51.190.179: site1 site2 200, no sign-in   PASS
+13 Login page          Cognito hosted login (alb-cft-133671)              PASS
+14 allowed -> site1    site1 page as allowed, ALB->backend TLSv1.3        PASS
+15 allowed -> site2    site2 page, no password (single sign-on)           PASS
+16 denied              signed in, Access: no access (not in group)        PASS
+17 Self sign-up        new account in allowed, reached site1              PASS
+18 Key exchange        X25519MLKEM768 at the edge                         PASS
 
 NOTE: Create your own account on any site (Sign up on the Cognito
 NOTE: page; the code comes from no-reply@verificationemail.com),
@@ -402,14 +452,15 @@ NOTE: reachable only through Cloudflare Access (Cognito sign-in).
 | 9 | No inbound | no security group in the VPC admits any address range |
 | 10 | Tunnel | Cloudflare reports the tunnel healthy, and its config has routes for every site |
 | 11 | Access gate | without a session, every site redirects to the Access sign-in |
-| 12 | Login page | Access hands the browser to the Cognito hosted login |
-| 13 | allowed -> site1 | the full sign-in (Access, Cognito form, callback) ends on site1's page, which names the user and shows the HTTPS hops |
-| 14 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
-| 15 | denied | the same sign-in ends at Access's "That account does not have access." |
-| 16 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
-| 17 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
+| 12 | From the VPC | `curl` on a backend (run over SSM) leaves through the NAT gateway, and every site answers 200 with no sign-in |
+| 13 | Login page | Access hands the browser to the Cognito hosted login |
+| 14 | allowed -> site1 | the full sign-in (Access, Cognito form, callback) ends on site1's page, which names the user and shows the HTTPS hops |
+| 15 | allowed -> site2 | in the same browser, site2 opens without the password form (single sign-on) and shows site2's page |
+| 16 | denied | the same sign-in ends at Access's "That account does not have access." |
+| 17 | Self sign-up | an account created through Cognito's sign-up API and confirmed is added to `allowed` by the trigger and reaches site1; it's deleted afterwards |
+| 18 | Key exchange | an ML-KEM-only client negotiates `X25519MLKEM768` with the edge |
 
-Checks 12–16 drive the browser flow with `curl`. Access's sign-in page
+Checks 13–17 drive the browser flow with `curl`. Access's sign-in page
 forwards to Cognito with JavaScript, so `validate.sh` takes the same
 Cognito link from the page, as a browser would.
 
@@ -459,7 +510,7 @@ are free on the Zero Trust Free plan, up to 50 users.
 | `01-lab/cognito.tf` | User pool with self sign-up, hosted login domain, app client for Access, the `allowed` group, two lab users |
 | `01-lab/signup.tf` | The post-confirmation Lambda that adds new accounts to `allowed`, its role and Cognito's permission to call it |
 | `01-lab/code/post_confirmation.py` | The trigger's code |
-| `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site, and the public exception: a Bypass policy and a `/healthz` application per site |
+| `01-lab/access.tf` | Cognito as an OIDC identity provider, the shared group policy, an Access application per site, and the two exceptions: a Bypass policy and a `/healthz` application per site, and a Service Auth policy for the NAT gateway's IP |
 | `01-lab/outputs.tf` | Values for the scripts; the lab users' passwords and the app client secret (sensitive) |
 | `01-lab/scripts/connector.sh.tpl` | Connector boot: the token from SSM, Docker and Compose, `compose.yaml` running the pinned `cloudflared` image |
 | `01-lab/scripts/backend.sh.tpl` | A backend's ten-year self-signed certificate, NGINX on 443, and the demo page in the site's colour |

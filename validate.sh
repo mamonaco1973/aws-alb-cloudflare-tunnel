@@ -19,6 +19,9 @@
 #                        a route for every site
 #   Access gate          without a session, every site redirects to the
 #                        Access login on the team domain
+#   From the VPC         curl on a backend (over SSM) leaves through
+#                        the NAT gateway; Access admits that IP without
+#                        a sign-in (Service Auth), so every site is 200
 #   Login page           Access sends the browser on to the Cognito
 #                        hosted login
 #   allowed -> site1     signs in and gets site1's page, which names the
@@ -324,6 +327,58 @@ if [[ "${ok}" == yes ]]; then
   detail="${gated[*]} -> 302 to ${team%%.*}..."
 fi
 result "Access gate" "${detail}" "${ok}"
+
+# ------------------------------------------------------------------------------
+# From the VPC: admitted by IP, no sign-in
+# ------------------------------------------------------------------------------
+# Run curl on the first site's backend over SSM. Its requests leave
+# through the NAT gateway, so Cloudflare sees the NAT gateway's public
+# IP, which the from_vpc policy (Service Auth) admits without a login.
+# Every site must answer 200 with its own page, and the instance's egress
+# address must be the NAT gateway's. The check above ("Access gate")
+# already shows that the same URLs from here get the login instead.
+# ------------------------------------------------------------------------------
+
+ok=no
+nat_ip=$(out nat_public_ip)
+probe_script=$(cat <<SCRIPT
+echo "egress \$(curl -s --max-time 10 https://checkip.amazonaws.com)"
+for f in $(for s in "${sites[@]}"; do site "${s}" fqdn; done | paste -sd' '); do
+  curl -s --max-time 15 -o /tmp/p.html -w "\$f %{http_code} " "https://\$f/"
+  grep -o '<title>[^<]*</title>' /tmp/p.html || echo none
+done
+SCRIPT
+)
+cmd_id=$(aws ssm send-command \
+  --instance-ids "$(site "${first}" backend_instance_id)" \
+  --document-name AWS-RunShellScript \
+  --parameters "commands=[\"echo $(base64 -w0 <<<"${probe_script}") | base64 -d | bash\"]" \
+  --query Command.CommandId --output text 2>/dev/null || true)
+vpc_out=""
+if [[ -n "${cmd_id}" ]]; then
+  aws ssm wait command-executed --command-id "${cmd_id}" \
+    --instance-id "$(site "${first}" backend_instance_id)" 2>/dev/null || true
+  vpc_out=$(aws ssm get-command-invocation --command-id "${cmd_id}" \
+    --instance-id "$(site "${first}" backend_instance_id)" \
+    --query StandardOutputContent --output text 2>/dev/null || true)
+fi
+egress=$(sed -n 's/^egress //p' <<<"${vpc_out}")
+passed=0
+for s in "${sites[@]}"; do
+  grep -q "^$(site "${s}" fqdn) 200 <title>alb-cft ${s}</title>" \
+    <<<"${vpc_out}" && passed=$((passed + 1))
+done
+if [[ -z "${vpc_out}" ]]; then
+  detail="could not run curl on the backend over SSM"
+elif [[ "${egress}" != "${nat_ip}" ]]; then
+  detail="egress ${egress:-unknown}, not the NAT IP ${nat_ip}"
+elif [[ ${passed} -ne ${#sites[@]} ]]; then
+  detail="from ${nat_ip}: only ${passed}/${#sites[@]} sites answered 200"
+else
+  detail="from ${nat_ip}: ${sites[*]} 200, no sign-in"
+  ok=yes
+fi
+result "From the VPC" "${detail}" "${ok}"
 
 # ------------------------------------------------------------------------------
 # The browser flow, with curl
